@@ -43,7 +43,17 @@ func (infos *Infos) wakeTCPClientContext(ctx context.Context, client connectClie
 			state.call = call
 			safeGo(func() {
 				// Shared maintenance survives cancellation of an individual HTTP waiter.
-				defer func() { state.Lock(); state.call = nil; state.client = client; close(call.done); state.Unlock() }()
+				defer func() {
+					state.Lock()
+					// The default error also covers a panic before probeTCP returns.
+					if call.err != nil {
+						stat.markDead()
+					}
+					state.call = nil
+					state.client = client
+					close(call.done)
+					state.Unlock()
+				}()
 				workCtx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 				defer cancel()
 				call.err = infos.probeTCP(workCtx, client, cate)

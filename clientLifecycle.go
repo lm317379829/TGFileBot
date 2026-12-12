@@ -55,6 +55,11 @@ func closeTelegramClient(client *telegram.Client) error {
 func (infos *Infos) stopUserClient(discardSession bool) {
 	infos.UserClientMu.Lock()
 	defer infos.UserClientMu.Unlock()
+	infos.stopUserClientLocked(discardSession)
+}
+
+// Caller holds UserClientMu, including when rejecting a queried identity.
+func (infos *Infos) stopUserClientLocked(discardSession bool) {
 	client := infos.UserClient.Swap(nil)
 	infos.Status.Store(0)
 	select {

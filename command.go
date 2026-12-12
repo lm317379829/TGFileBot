@@ -30,6 +30,10 @@ func handleBotCommand(m *telegram.NewMessage) error {
 // Keep Telegram sends and delayed deletion at the boundary so command decisions
 // and persisted changes can be verified without a live Telegram account.
 func dispatchBotCommand(m *telegram.NewMessage, sendMS func(*telegram.NewMessage, any, *telegram.SendOptions, ...int), scheduleDelete func(*telegram.NewMessage)) error {
+	return dispatchBotCommandWithLinks(m, sendMS, scheduleDelete, sendLink)
+}
+
+func dispatchBotCommandWithLinks(m *telegram.NewMessage, sendMS func(*telegram.NewMessage, any, *telegram.SendOptions, ...int), scheduleDelete func(*telegram.NewMessage), replyLinks func(*telegram.NewMessage, []string) error) error {
 	if m == nil || m.Message == nil {
 		return nil
 	}
@@ -39,6 +43,11 @@ func dispatchBotCommand(m *telegram.NewMessage, sendMS func(*telegram.NewMessage
 		}
 		sendMS(message, "你没有使用此命令的权限", nil, 60)
 		return false
+	}
+	sendDiagnostic := func(prefix string, err error) {
+		for _, page := range diagnosticReplyPages(prefix, err.Error()) {
+			sendMS(m, page, &telegram.SendOptions{ParseMode: "none"}, 60)
+		}
 	}
 	// 该函数由 gogram 在收到消息时异步回调。goroutine panic 不受 http handler
 	// 的内置 recover 保护，若此处未恢复会直接终止整个进程（整个机器人退出）。
@@ -77,9 +86,14 @@ func dispatchBotCommand(m *telegram.NewMessage, sendMS func(*telegram.NewMessage
 		}
 	}
 
-	command, args := parseBotCommand(text, infos.BotUsername)
-	if strings.HasPrefix(text, "/") && command == "" {
-		return nil
+	var command, args string
+	// Downloadable attachments keep their captions as data, even when a caption
+	// starts with a command. Web previews still follow the text command path.
+	if !m.IsMedia() || (m.Photo() == nil && m.Document() == nil && m.Video() == nil) {
+		command, args = parseBotCommand(text, infos.BotUsername)
+		if strings.HasPrefix(text, "/") && command == "" {
+			return nil
+		}
 	}
 	if command != "" {
 		text = command
@@ -124,7 +138,7 @@ func dispatchBotCommand(m *telegram.NewMessage, sendMS func(*telegram.NewMessage
 			}
 			whiteID, err := strconv.ParseInt(strings.TrimSpace(strings.TrimPrefix(text, "/allow")), 10, 64)
 			if err != nil {
-				sendMS(m, fmt.Sprintf("添加白名单失败: %+v", err), nil, 60)
+				sendDiagnostic("添加白名单失败: ", err)
 				return nil
 			}
 
@@ -170,7 +184,7 @@ func dispatchBotCommand(m *telegram.NewMessage, sendMS func(*telegram.NewMessage
 				num, err = strconv.ParseInt(content, 10, 64)
 			}
 			if err != nil {
-				sendMS(m, fmt.Sprintf("移除白名单失败: %+v", err), nil, 60)
+				sendDiagnostic("移除白名单失败: ", err)
 				return nil
 			}
 
@@ -287,7 +301,7 @@ func dispatchBotCommand(m *telegram.NewMessage, sendMS func(*telegram.NewMessage
 			}
 			value, err := strconv.Atoi(content)
 			if err != nil {
-				sendMS(m, fmt.Sprintf("DC格式错误: %+v", err), nil, 60)
+				sendDiagnostic("DC格式错误: ", err)
 				return nil
 			}
 			if value < 1 || value > 5 {
@@ -305,9 +319,19 @@ func dispatchBotCommand(m *telegram.NewMessage, sendMS func(*telegram.NewMessage
 			if !needAdmin(m) {
 				return nil
 			}
+			sendSite := func(prefix, value string) {
+				reply := prefix + html.EscapeString(value)
+				if len(reply) <= maxReplyHTMLBytes {
+					sendMS(m, reply, nil, 60)
+					return
+				}
+				for _, page := range diagnosticReplyPages(prefix, value) {
+					sendMS(m, page, &telegram.SendOptions{ParseMode: "none"}, 60)
+				}
+			}
 			content := strings.TrimSpace(strings.TrimPrefix(text, "/site"))
 			if content == "" {
-				sendMS(m, fmt.Sprintf("当前反代地址: %s", html.EscapeString(conf.Site)), nil, 60)
+				sendSite("当前反代地址: ", conf.Site)
 				return nil
 			}
 			if _, err := buildStreamLink(content, StreamLinkParams{}); err != nil {
@@ -319,7 +343,7 @@ func dispatchBotCommand(m *telegram.NewMessage, sendMS func(*telegram.NewMessage
 				sendMS(m, fmt.Sprintf("保存配置失败: %+v", err), nil, 60)
 				return nil
 			}
-			sendMS(m, fmt.Sprintf("反代地址已设置为: %s", html.EscapeString(content)), nil, 60)
+			sendSite("反代地址已设置为: ", content)
 			return nil
 		case "/size":
 			if !needAdmin(m) {
@@ -350,20 +374,29 @@ func dispatchBotCommand(m *telegram.NewMessage, sendMS func(*telegram.NewMessage
 			if !needAdmin(m) {
 				return nil
 			}
+			sendProxyReply := func(prefix, value string) {
+				reply := prefix + html.EscapeString(value)
+				if len(reply) <= maxReplyHTMLBytes {
+					sendMS(m, reply, nil, 60)
+					return
+				}
+				for _, page := range diagnosticReplyPages(prefix, value) {
+					sendMS(m, page, &telegram.SendOptions{ParseMode: "none"}, 60)
+				}
+			}
 			content := strings.TrimSpace(strings.TrimPrefix(text, "/proxy"))
 			if content == "" {
 				if conf.Proxy == "" {
 					sendMS(m, "当前未设置代理", nil, 60)
 					return nil
 				} else {
-					sendMS(m, fmt.Sprintf("当前代理: %s", html.EscapeString(conf.Proxy)), nil, 60)
+					sendProxyReply("当前代理: ", conf.Proxy)
 					return nil
 				}
 			}
 			if content == "off" {
 				content = ""
-			}
-			if _, err := telegram.ProxyFromURL(content); err != nil {
+			} else if _, err := telegram.ProxyFromURL(content); err != nil {
 				sendMS(m, "代理地址格式错误", nil, 60)
 				return nil
 			}
@@ -372,7 +405,11 @@ func dispatchBotCommand(m *telegram.NewMessage, sendMS func(*telegram.NewMessage
 				sendMS(m, fmt.Sprintf("保存配置失败: %+v", err), nil, 60)
 				return nil
 			}
-			sendMS(m, fmt.Sprintf("代理已设置为: %s", html.EscapeString(content)), nil, 60)
+			if content == "" {
+				sendMS(m, "代理已关闭", nil, 60)
+			} else {
+				sendProxyReply("代理已设置为: ", content)
+			}
 			return nil
 		case "/password":
 			if !needAdmin(m) {
@@ -380,7 +417,11 @@ func dispatchBotCommand(m *telegram.NewMessage, sendMS func(*telegram.NewMessage
 			}
 			content := strings.TrimSpace(strings.TrimPrefix(text, "/password"))
 			if content == "" {
-				sendMS(m, "当前密码已设置", nil, 60)
+				status := "当前密码已设置"
+				if conf.Password == "" {
+					status = "当前密码未设置"
+				}
+				sendMS(m, status, nil, 60)
 				return nil
 			}
 			if err := infos.refreshConf(func(c *Conf) { c.Password = content }); err != nil {
@@ -399,12 +440,24 @@ func dispatchBotCommand(m *telegram.NewMessage, sendMS func(*telegram.NewMessage
 				sendMS(m, fmt.Sprintf("当前频道ID: %d", conf.ChannelID), nil, 60)
 				return nil
 			}
-			if !strings.HasPrefix(content, "-100") {
-				content = "-100" + content
+			// 频道 ID 统一按数值换算为带标记形式; 字符串拼接 "-100" 在短 ID
+			// 与超过 10 位十进制宽度的 ID 上都会得到并不存在的频道
+			number, err := strconv.ParseInt(strings.TrimPrefix(content, "@"), 10, 64)
+			value := int64(0)
+			valid := err == nil
+			if valid {
+				if number < 0 {
+					value, valid = number, number < channelIDOffset
+				} else {
+					value, valid = channelCID(number)
+				}
 			}
-			value, err := strconv.ParseInt(content, 10, 64)
-			if err != nil {
-				sendMS(m, fmt.Sprintf("频道ID格式错误: %+v", err), nil, 60)
+			if !valid {
+				reason := errors.New("频道 ID 超出有效范围")
+				if err != nil {
+					reason = err
+				}
+				sendDiagnostic("频道ID格式错误: ", reason)
 				return nil
 			}
 			if err := infos.refreshConf(func(c *Conf) { c.ChannelID = value }); err != nil {
@@ -476,11 +529,11 @@ func dispatchBotCommand(m *telegram.NewMessage, sendMS func(*telegram.NewMessage
 				sendMS(m, "请提供要添加的频道别名", nil, 60)
 				return nil
 			}
-			channel = strings.TrimPrefix(channel, "@")
+			channel = strings.TrimLeft(channel, "@")
 
 			added := false
 			if err := infos.refreshConf(func(c *Conf) {
-				if !slices.Contains(c.Channels, channel) {
+				if !slices.ContainsFunc(c.Channels, func(existing string) bool { return strings.EqualFold(strings.TrimLeft(existing, "@"), channel) }) {
 					c.Channels = append(c.Channels, channel)
 					added = true
 				}
@@ -510,7 +563,7 @@ func dispatchBotCommand(m *telegram.NewMessage, sendMS func(*telegram.NewMessage
 			indexStr, byIndex := strings.CutPrefix(content, "#")
 			var index int
 			var indexErr error
-			channelByName := strings.TrimPrefix(content, "@")
+			channelByName := strings.TrimLeft(content, "@")
 			if byIndex {
 				index, indexErr = strconv.Atoi(indexStr)
 			}
@@ -524,14 +577,17 @@ func dispatchBotCommand(m *telegram.NewMessage, sendMS func(*telegram.NewMessage
 						successMes = fmt.Sprintf("按索引移除频道成功: %s", html.EscapeString(removed))
 						found = true
 					}
-				} else if slices.Contains(c.Channels, channelByName) {
+				} else if slices.ContainsFunc(c.Channels, func(existing string) bool { return strings.EqualFold(strings.TrimLeft(existing, "@"), channelByName) }) {
 					removed = channelByName
 					successMes = fmt.Sprintf("按内容移除频道成功: %s", html.EscapeString(channelByName))
 					found = true
 				}
 				if found {
 					c.Channels = slices.DeleteFunc(c.Channels, func(key string) bool {
-						return key == removed
+						if !byIndex {
+							key = strings.TrimLeft(key, "@")
+						}
+						return strings.EqualFold(key, removed)
 					})
 				}
 			}); err != nil {
@@ -543,7 +599,7 @@ func dispatchBotCommand(m *telegram.NewMessage, sendMS func(*telegram.NewMessage
 			if !found {
 				if byIndex {
 					if indexErr != nil {
-						sendMS(m, fmt.Sprintf("索引格式错误: %+v", indexErr), nil, 60)
+						sendDiagnostic("索引格式错误: ", indexErr)
 					} else {
 						sendMS(m, fmt.Sprintf("索引 #%d 超出频道列表范围", index), nil, 60)
 					}
@@ -563,49 +619,53 @@ func dispatchBotCommand(m *telegram.NewMessage, sendMS func(*telegram.NewMessage
 				sendMS(m, "请提供要列出的类别: <code>channels</code> | <code>rules</code> | <code>ids</code>", nil, 60)
 				return nil
 			}
+			sendList := func(heading string, entries []listReplyEntry) {
+				pages, err := listReplyPages(heading, entries)
+				if err != nil {
+					sendMS(m, "列表内容过长，无法发送", nil, 60)
+					return
+				}
+				for _, page := range pages {
+					sendMS(m, page, nil, 60)
+				}
+			}
 			switch content {
 			case "channels":
-				var values strings.Builder
 				count := len(conf.Channels)
 				if count == 0 {
 					sendMS(m, "⚠️ <b>暂无搜索频道别名</b>", nil, 60)
 					break
 				}
-				values.WriteString(fmt.Sprintf("🔍 <b>搜索频道别名列表</b> (共 %d 个)\n", count))
-				values.WriteString("━━━━━━━━━━━━━━━\n")
-				for num, ch := range conf.Channels {
-					if !strings.HasPrefix(ch, "@") {
-						ch = "@" + ch
+				entries := make([]listReplyEntry, 0, count)
+				for _, channel := range conf.Channels {
+					if !strings.HasPrefix(channel, "@") {
+						channel = "@" + channel
 					}
-					values.WriteString(fmt.Sprintf("#%d. %s\n", num, html.EscapeString(ch)))
+					entries = append(entries, listReplyEntry{value: channel})
 				}
-				sendMS(m, values.String(), nil, 60)
+				sendList(fmt.Sprintf("🔍 <b>搜索频道别名列表</b> (共 %d 个)\n", count), entries)
 			case "ids":
-				var values strings.Builder
 				count := len(conf.WhiteIDs)
 				if count == 0 {
 					sendMS(m, "⚠️ <b>白名单目前为空</b>", nil, 60)
 					break
 				}
-				values.WriteString(fmt.Sprintf("🛡️ <b>白名单 ID 列表</b> (共 %d 个)\n", count))
-				values.WriteString("━━━━━━━━━━━━━━━\n")
-				for num, whiteID := range conf.WhiteIDs {
-					values.WriteString(fmt.Sprintf("#%d. <code>%d</code>\n", num, whiteID))
+				entries := make([]listReplyEntry, 0, count)
+				for _, whiteID := range conf.WhiteIDs {
+					entries = append(entries, listReplyEntry{value: strconv.FormatInt(whiteID, 10), code: true})
 				}
-				sendMS(m, values.String(), nil, 60)
+				sendList(fmt.Sprintf("🛡️ <b>白名单 ID 列表</b> (共 %d 个)\n", count), entries)
 			case "rules":
-				var values strings.Builder
 				count := len(conf.Rules)
 				if count == 0 {
 					sendMS(m, "⚠️ <b>目前暂无正则过滤规则</b>", nil, 60)
 					break
 				}
-				values.WriteString(fmt.Sprintf("🚫 <b>正则过滤规则列表</b> (共 %d 个)\n", count))
-				values.WriteString("━━━━━━━━━━━━━━━\n")
-				for num, rule := range conf.Rules {
-					values.WriteString(fmt.Sprintf("#%d. <code>%s</code>\n", num, html.EscapeString(rule)))
+				entries := make([]listReplyEntry, 0, count)
+				for _, rule := range conf.Rules {
+					entries = append(entries, listReplyEntry{value: rule, code: true})
 				}
-				sendMS(m, values.String(), nil, 60)
+				sendList(fmt.Sprintf("🚫 <b>正则过滤规则列表</b> (共 %d 个)\n", count), entries)
 			default:
 				sendMS(m, "类别错误", nil, 60)
 			}
@@ -661,7 +721,7 @@ func dispatchBotCommand(m *telegram.NewMessage, sendMS func(*telegram.NewMessage
 
 			lines, err := readLastLines(infos.FilePath, content, num)
 			if err != nil {
-				sendMS(m, fmt.Sprintf("读取日志失败: %+v", err), nil, 60)
+				sendDiagnostic("读取日志失败: ", err)
 				return nil
 			}
 
@@ -671,7 +731,7 @@ func dispatchBotCommand(m *telegram.NewMessage, sendMS func(*telegram.NewMessage
 			}
 
 			for _, page := range logReplyPages(lines) {
-				sendMS(m, page, &telegram.SendOptions{ParseMode: "html"})
+				sendMS(m, page.text, &telegram.SendOptions{ParseMode: "none", Entities: page.entities})
 			}
 			return nil
 		case "/addrule":
@@ -684,7 +744,7 @@ func dispatchBotCommand(m *telegram.NewMessage, sendMS func(*telegram.NewMessage
 				return nil
 			}
 			if _, err := regexp.Compile(rule); err != nil {
-				sendMS(m, fmt.Sprintf("正则表达式格式错误: %+v", err), nil, 60)
+				sendDiagnostic("正则表达式格式错误: ", err)
 				return nil
 			}
 
@@ -752,13 +812,19 @@ func dispatchBotCommand(m *telegram.NewMessage, sendMS func(*telegram.NewMessage
 
 			if !found {
 				if byIndex && indexErr != nil {
-					sendMS(m, fmt.Sprintf("索引格式错误: %+v", indexErr), nil, 60)
+					sendDiagnostic("索引格式错误: ", indexErr)
 				} else {
 					sendMS(m, "未找到该规则", nil, 60)
 				}
 				return nil
 			}
 			infos.buildRexRules()
+			if byIndex && len(successMes) > maxReplyHTMLBytes {
+				for _, page := range diagnosticReplyPages("按索引移除规则成功: ", removed) {
+					sendMS(m, page, &telegram.SendOptions{ParseMode: "none"}, 60)
+				}
+				return nil
+			}
 			sendMS(m, successMes, nil, 60)
 			return nil
 		default:
@@ -769,14 +835,14 @@ func dispatchBotCommand(m *telegram.NewMessage, sendMS func(*telegram.NewMessage
 				sendMS(m, "你没有使用此机器人的权限", nil, 60)
 				return nil
 			}
-			return handleMess(m)
+			return handleMess(m, replyLinks)
 		}
 	}
 	return nil
 }
 
 // handleMess 处理接收到的普通消息，解析其中的媒体文件或 Telegram 链接
-func handleMess(m *telegram.NewMessage) error {
+func handleMess(m *telegram.NewMessage, replyLinks func(*telegram.NewMessage, []string) error) error {
 	// 如果是用户发送或转发来的、带有图片/文档/视频的消息，直接生成直链
 	if m.IsMedia() && (m.Photo() != nil || m.Document() != nil || m.Video() != nil) {
 		conf := infos.Conf.Load()
@@ -787,13 +853,14 @@ func handleMess(m *telegram.NewMessage) error {
 			sendMS(m, "频道帖子没有个人发送者, 无法生成带鉴权的直链", nil, 60)
 			return nil
 		}
+		cid, username := conversationIdentity(*m)
 		params := StreamLinkParams{
-			CID:  m.ChatID(),
+			CID:  cid,
 			MID:  m.ID,
 			Cate: "bot",
 		}
-		if m.Channel != nil && m.Channel.Username != "" {
-			params.CName = m.Channel.Username
+		if username != "" {
+			params.CName = username
 		}
 		if conf.Password != "" {
 			params.Hash = infos.calculateHash(m.SenderID())
@@ -803,7 +870,7 @@ func handleMess(m *telegram.NewMessage) error {
 			return err
 		}
 		links := []string{link}
-		return sendLink(m, links)
+		return replyLinks(m, links)
 	}
 
 	if infos.Status.Load() != 3 {
@@ -858,7 +925,7 @@ func handleMess(m *telegram.NewMessage) error {
 	if len(links) == 0 {
 		return nil
 	}
-	if err := sendLink(m, links); err != nil {
+	if err := replyLinks(m, links); err != nil {
 		log.Printf("发送消息失败: %+v", err)
 	}
 	return nil
@@ -883,11 +950,15 @@ func sendLinkReplies(links []string, reply func(string, *telegram.SendOptions) e
 		if len(text) > maxReplyHTMLBytes {
 			return errors.New("单个链接过长，无法放入 Telegram 消息")
 		}
+		download, err := directDownloadLink(link)
+		if err != nil {
+			return err
+		}
 		markup := telegram.NewKeyboard().AddRow(
-			telegram.Button.URL("🚀 直接下载", fmt.Sprintf("%s&download=true", link)),
+			telegram.Button.URL("🚀 直接下载", download),
 		).Build()
 
-		err := reply(text, &telegram.SendOptions{
+		err = reply(text, &telegram.SendOptions{
 			ParseMode:   "html",
 			ReplyMarkup: markup,
 		})

@@ -129,6 +129,16 @@ func streamTaskBudgetRemaining(task *Task) time.Duration {
 // waitContent consumes one completed task. Timers use the shared deadline and
 // always recheck it after firing, so a new FloodWait cannot cause an early exit.
 func (task *Task) waitContent(ctx context.Context) ([]byte, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, streamTaskError(ctx, err)
+	}
+	completed := func(content []byte, open bool) ([]byte, bool, error) {
+		// Request cancellation wins even when both the data and Done are ready.
+		if err := ctx.Err(); err != nil {
+			return nil, false, streamTaskError(ctx, err)
+		}
+		return content, open, nil
+	}
 	budget := task.Budget
 	if budget == nil {
 		budget = newStreamTaskBudgetWithClock(ctx, streamTaskTimeout, time.Now, false)
@@ -140,7 +150,7 @@ func (task *Task) waitContent(ctx context.Context) ([]byte, bool, error) {
 		// A finished chunk remains valid if it waited behind a slow writer.
 		select {
 		case content, ok := <-task.Content:
-			return content, ok, nil
+			return completed(content, ok)
 		default:
 		}
 		select {
@@ -151,12 +161,12 @@ func (task *Task) waitContent(ctx context.Context) ([]byte, bool, error) {
 			// Prefer that completed result when both notifications are ready.
 			select {
 			case content, ok := <-task.Content:
-				return content, ok, nil
+				return completed(content, ok)
 			default:
 				return nil, false, streamTaskError(budget.Context(), budget.Context().Err())
 			}
 		case content, ok := <-task.Content:
-			return content, ok, nil
+			return completed(content, ok)
 		case <-timer.C:
 			if remaining := budget.Remaining(); remaining > 0 {
 				timer.Reset(remaining)

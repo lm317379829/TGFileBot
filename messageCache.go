@@ -10,6 +10,17 @@ import (
 
 var errNoMessages = errors.New("未获取到消息")
 
+// A newer version is useful for a download only while its anchor is media.
+func firstRefreshedMessage(ms []telegram.NewMessage) (telegram.NewMessage, error) {
+	if len(ms) == 0 {
+		return telegram.NewMessage{}, errNoMessages
+	}
+	if !hasDownloadableFile(ms[0]) {
+		return ms[0], errors.New("消息不包含可下载文件")
+	}
+	return ms[0], nil
+}
+
 // Separate IDs, pagination, query text, and filters so unrelated requests cannot
 // accidentally address the same immutable message snapshot.
 func messageCacheKey(params HandleMs, username string) string {

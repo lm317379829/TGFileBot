@@ -20,9 +20,17 @@ func findTelegramLinks(text string) [][]string {
 	var links [][]string
 	starts := telegramLinkStartRe.FindAllStringIndex(text, -1)
 	for i, span := range starts {
+		matched := text[span[0]:span[1]]
+		explicitScheme := strings.HasPrefix(strings.ToLower(matched), "http://") || strings.HasPrefix(strings.ToLower(matched), "https://")
 		if span[0] > 0 {
 			previous, _ := utf8.DecodeLastRuneInString(text[:span[0]])
-			if previous <= unicode.MaxASCII && (unicode.IsLetter(previous) || unicode.IsDigit(previous) || strings.ContainsRune("_@./", previous)) {
+			// Do not match the t.me suffix inside another hostname/path token. An
+			// explicit URL scheme is a delimiter, so adjacent non-ASCII prose may
+			// still introduce a complete https://t.me URL.
+			if previous <= unicode.MaxASCII && (unicode.IsLetter(previous) || unicode.IsDigit(previous) || strings.ContainsRune("_@./-", previous)) {
+				continue
+			}
+			if !explicitScheme && (unicode.IsLetter(previous) || unicode.IsDigit(previous) || unicode.IsMark(previous)) {
 				continue
 			}
 		}

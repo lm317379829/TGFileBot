@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"log"
 	"math"
@@ -292,10 +294,15 @@ func handleClientIP(r *http.Request) string {
 }
 
 // evictOldest 为下一次插入腾出容量。返回 false 表示容量禁用，调用方不得插入。
-func evictOldest[T any](cache map[string]*T, maxCount int, timeOf func(*T) time.Time, label string) bool {
+func evictOldest[T any](cache map[string]*T, maxCount int, timeOf func(*T) time.Time, label string, targetKeys ...string) bool {
 	if maxCount <= 0 {
 		clear(cache)
 		return false
+	}
+	if len(targetKeys) > 0 {
+		if _, replacing := cache[targetKeys[0]]; replacing {
+			return true
+		}
 	}
 	if len(cache) < maxCount {
 		return true
@@ -316,16 +323,20 @@ func evictOldest[T any](cache map[string]*T, maxCount int, timeOf func(*T) time.
 	return true
 }
 
-func evictOldestMediaCache(cache map[string]*MediaCache, maxCount int) bool {
-	return evictOldest(cache, maxCount, func(v *MediaCache) time.Time { return v.Time }, "媒体缓存")
+func evictOldestMediaCache(cache map[string]*MediaCache, maxCount int, regions ...string) bool {
+	label := "媒体缓存"
+	if len(regions) > 0 {
+		label = regions[0] + label
+	}
+	return evictOldest(cache, maxCount, func(v *MediaCache) time.Time { return v.Time }, label)
 }
 
-func evictOldestMsCache(cache map[string]*MsCache, maxCount int) bool {
-	return evictOldest(cache, maxCount, func(v *MsCache) time.Time { return v.Time }, "消息缓存")
+func evictOldestMsCache(cache map[string]*MsCache, maxCount int, targetKeys ...string) bool {
+	return evictOldest(cache, maxCount, func(v *MsCache) time.Time { return v.Time }, "消息缓存", targetKeys...)
 }
 
-func evictOldestChannelCache(cache map[string]*ChannelInfo, maxCount int) bool {
-	return evictOldest(cache, maxCount, func(v *ChannelInfo) time.Time { return v.Time }, "频道缓存")
+func evictOldestChannelCache(cache map[string]*ChannelInfo, maxCount int, targetKeys ...string) bool {
+	return evictOldest(cache, maxCount, func(v *ChannelInfo) time.Time { return v.Time }, "频道缓存", targetKeys...)
 }
 
 func evictOldestLatestGID(cache map[string]*LatestMIDs, maxCount int) bool {
@@ -363,6 +374,122 @@ func mediaCacheSizes(size, maxCacheSize int64) (headSize int64, tailSize int64) 
 	return
 }
 
+var errPageSuperseded = errors.New("分页请求已被更新的首页重开取代")
+
+type offsetScope struct {
+	prefix string
+	suffix string
+}
+
+func (scope offsetScope) key(page int) string {
+	return scope.prefix + strconv.Itoa(page) + scope.suffix
+}
+
+type offsetSequenceState struct {
+	issued    uint64 // last reserved homepage generation
+	published uint64 // last successful homepage generation
+	active    int
+}
+
+type offsetTicket struct {
+	scope      offsetScope
+	generation uint64
+	restarting bool
+}
+
+// Read a continuation's cursor and generation together. A homepage only
+// reserves its generation here; it becomes current on successful publication.
+func beginOffsetRequest(scope offsetScope, page int, offset int32, restarting bool) (int32, offsetTicket) {
+	offSets.Mutex.Lock()
+	defer offSets.Mutex.Unlock()
+	state := offSets.Sequences[scope]
+	if state == nil {
+		state = &offsetSequenceState{}
+		offSets.Sequences[scope] = state
+	}
+	state.active++
+	ticket := offsetTicket{scope: scope, generation: state.published, restarting: restarting}
+	if restarting {
+		state.issued++
+		ticket.generation = state.issued
+	} else if page > 1 && offset == 0 {
+		offset = getOffsetLocked(scope.key(page))
+	}
+	return offset, ticket
+}
+
+func endOffsetRequest(ticket offsetTicket) {
+	offSets.Mutex.Lock()
+	defer offSets.Mutex.Unlock()
+	state := offSets.Sequences[ticket.scope]
+	state.active--
+	if state.active == 0 {
+		delete(offSets.Sequences, ticket.scope)
+	}
+}
+
+func getOffsetLocked(key string) int32 {
+	if entry, ok := offSets.OffSets[key]; ok {
+		if time.Since(entry.Time) < time.Hour {
+			return entry.Offset
+		}
+		delete(offSets.OffSets, key)
+	}
+	return 0
+}
+
+func setOffsetLocked(kname string, value int32) {
+	_, replacing := offSets.OffSets[kname]
+	if !replacing && len(offSets.OffSets) >= 32 {
+		var oldestKname string
+		var oldestTime time.Time
+		for k, v := range offSets.OffSets {
+			if oldestTime.IsZero() || v.Time.Before(oldestTime) {
+				oldestTime = v.Time
+				oldestKname = k
+			}
+		}
+		if !oldestTime.IsZero() {
+			delete(offSets.OffSets, oldestKname)
+		}
+	}
+	offSets.OffSets[kname] = OffSet{Offset: value, Time: time.Now()}
+}
+
+// Validate and publish under one lock. Restarting invalidates in-flight
+// continuations even when the new homepage has no next cursor.
+func publishOffsets(ctx context.Context, ticket offsetTicket, nextPage int, value int32, hasValue bool) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	offSets.Mutex.Lock()
+	defer offSets.Mutex.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	state := offSets.Sequences[ticket.scope]
+	if state == nil {
+		return errPageSuperseded
+	}
+	if ticket.restarting {
+		if ticket.generation <= state.published {
+			return errPageSuperseded
+		}
+		state.published = ticket.generation
+		for existing := range offSets.OffSets {
+			if strings.HasPrefix(existing, ticket.scope.prefix) && strings.HasSuffix(existing, ticket.scope.suffix) {
+				delete(offSets.OffSets, existing)
+			}
+		}
+	} else if ticket.generation != state.published {
+		return errPageSuperseded
+	}
+	if hasValue {
+		setOffsetLocked(ticket.scope.key(nextPage), value)
+	}
+	return nil
+}
+
 // handleOffset 处理消息偏移量
 func handleOffset(act, kname string, value int32) (offset int32) {
 	offSets.Mutex.Lock()
@@ -375,31 +502,9 @@ func handleOffset(act, kname string, value int32) (offset int32) {
 			}
 		}
 	case "get":
-		if values, ok := offSets.OffSets[kname]; ok {
-			if time.Since(values.Time) < time.Hour {
-				offset = values.Offset
-			} else {
-				delete(offSets.OffSets, kname)
-			}
-		}
+		offset = getOffsetLocked(kname)
 	case "set":
-		if len(offSets.OffSets) >= 32 {
-			var oldestKname string
-			var oldestTime time.Time
-			for k, v := range offSets.OffSets {
-				if oldestTime.IsZero() || v.Time.Before(oldestTime) {
-					oldestTime = v.Time
-					oldestKname = k
-				}
-			}
-			if !oldestTime.IsZero() {
-				delete(offSets.OffSets, oldestKname)
-			}
-		}
-		offSets.OffSets[kname] = OffSet{
-			Offset: value,
-			Time:   time.Now(),
-		}
+		setOffsetLocked(kname, value)
 	}
 	return
 }
@@ -439,5 +544,6 @@ func contentDis(disposition, fileName string) string {
 		}
 	}
 
-	return fmt.Sprintf(`%s; filename="%s"; filename*=UTF-8''%s`, disposition, ascii.String(), url.PathEscape(clean))
+	encoded := strings.ReplaceAll(url.QueryEscape(clean), "+", "%20")
+	return fmt.Sprintf(`%s; filename="%s"; filename*=UTF-8''%s`, disposition, ascii.String(), encoded)
 }

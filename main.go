@@ -132,8 +132,9 @@ type OffSet struct {
 }
 
 type OffSets struct {
-	Mutex   *sync.Mutex       // 互斥锁, 保护并发安全
-	OffSets map[string]OffSet // 偏移量映射
+	Mutex     *sync.Mutex
+	OffSets   map[string]OffSet
+	Sequences map[offsetScope]*offsetSequenceState // 仅保留有请求在途的查询
 }
 
 type MediaContent struct {
@@ -305,6 +306,10 @@ var version = "v1.1.7"
 
 // main 是程序的入口函数
 func main() {
+	run((*Infos).startBot)
+}
+
+func run(startBot func(*Infos) error) {
 	startTime = time.Now()
 	// 解析命令行参数
 	files := flag.String("files", "files", "配置文件所属目录路径（包含 config.json, session 等）")
@@ -347,7 +352,8 @@ func main() {
 		log.Panicf("配置文件缺少必要的参数: AppID、AppHash、BotToken、UserID")
 	}
 
-	if conf.Site != "" && !strings.HasPrefix(conf.Site, "http://") && !strings.HasPrefix(conf.Site, "https://") {
+	site := strings.ToLower(conf.Site)
+	if conf.Site != "" && !strings.HasPrefix(site, "http://") && !strings.HasPrefix(site, "https://") {
 		log.Panicf("配置文件 site 必须以 http:// 或 https:// 开头")
 	}
 
@@ -360,7 +366,7 @@ func main() {
 	}
 
 	// 4. 启动 Bot 客户端
-	if err = infos.startBot(); err != nil {
+	if err = startBot(infos); err != nil {
 		return
 	}
 
@@ -509,8 +515,9 @@ func newInfos(filePath, filesPath string) (*Infos, error) {
 // newOffSets 初始化全局翻页偏移量缓存
 func newOffSets() *OffSets {
 	return &OffSets{
-		Mutex:   new(sync.Mutex),
-		OffSets: make(map[string]OffSet),
+		Mutex:     new(sync.Mutex),
+		OffSets:   make(map[string]OffSet),
+		Sequences: make(map[offsetScope]*offsetSequenceState),
 	}
 }
 

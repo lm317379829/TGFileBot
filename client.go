@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
+	"net/url"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -400,13 +402,30 @@ func (infos *Infos) startUserBotQR() (err error) {
 
 // checkStatus 获取当前 UserBot 登录状态并校验 ID 是否合法
 func (infos *Infos) checkStatus() error {
-	me, err := infos.UserClient.Load().GetMe()
-	return infos.applyUserStatus(me, err)
+	return infos.checkStatusWithUser(func(client *telegram.Client) (*telegram.UserObj, error) {
+		return client.GetMe()
+	})
 }
 
-func (infos *Infos) applyUserStatus(me *telegram.UserObj, getMeErr error) (err error) {
-	if err = checkUser(me, getMeErr, infos.Conf.Load().UserID); err != nil {
-		log.Printf("获取用户信息失败: %+v", err)
+func (infos *Infos) checkStatusWithUser(fetch func(*telegram.Client) (*telegram.UserObj, error)) error {
+	client := infos.UserClient.Load()
+	if client == nil {
+		return errors.New("UserBot 客户端未就绪")
+	}
+	me, err := fetch(client)
+	return infos.applyUserStatus(client, me, err)
+}
+
+func (infos *Infos) applyUserStatus(client *telegram.Client, me *telegram.UserObj, getMeErr error) (err error) {
+	// Query without the lifecycle lock, but bind every state change and any
+	// session disposal to the same client that performed the identity lookup.
+	infos.UserClientMu.Lock()
+	if client == nil || infos.UserClient.Load() != client {
+		infos.UserClientMu.Unlock()
+		return errors.New("UserBot 客户端已关闭或更换")
+	}
+	expectedID := infos.Conf.Load().UserID
+	if err = checkUser(me, getMeErr, expectedID); err != nil {
 		if getMeErr != nil || me == nil {
 			for {
 				status := infos.Status.Load()
@@ -414,14 +433,17 @@ func (infos *Infos) applyUserStatus(me *telegram.UserObj, getMeErr error) (err e
 					break
 				}
 			}
+			infos.UserClientMu.Unlock()
+			log.Printf("获取用户信息失败: %+v", err)
 			return err
 		}
-		infos.Status.Store(0)
-		log.Printf("登录失败: 用户ID不匹配, 期望 %d, 实际 %d", infos.Conf.Load().UserID, me.ID)
-
-		infos.resetStatus()
+		infos.stopUserClientLocked(true)
+		infos.UserClientMu.Unlock()
+		log.Printf("登录失败: 用户ID不匹配, 期望 %d, 实际 %d", expectedID, me.ID)
 		return combineErrors(err, infos.userBotClient())
 	}
+	infos.Status.Store(3)
+	infos.UserClientMu.Unlock()
 
 	name := me.FirstName + me.LastName
 	if me.Username != "" {
@@ -430,9 +452,6 @@ func (infos *Infos) applyUserStatus(me *telegram.UserObj, getMeErr error) (err e
 	src := fmt.Sprintf("登录成功! 用户: %s", name)
 	log.Print(src)
 	sendMS(nil, src, nil)
-	infos.Mutex.Lock()
-	infos.Status.Store(3)
-	infos.Mutex.Unlock()
 	return nil
 }
 
@@ -710,16 +729,27 @@ func (infos *Infos) list(channel string, page, limit int, offset int32, filter i
 }
 
 func (infos *Infos) listWithMessages(channel string, page, limit int, offset int32, filter int64, reverse bool, ctx context.Context, fetch func(HandleMs) (*MsCache, error)) (items Items, err error) {
+	return infos.listWithMessagesAndGroup(channel, page, limit, offset, filter, reverse, ctx, fetch,
+		func(ctx context.Context, client *telegram.Client, peer any, mid int32) ([]telegram.NewMessage, error) {
+			return client.GetMediaGroupContext(ctx, peer, mid)
+		})
+}
+
+func (infos *Infos) listWithMessagesAndGroup(channel string, page, limit int, offset int32, filter int64, reverse bool, ctx context.Context, fetch func(HandleMs) (*MsCache, error), getMediaGroup func(context.Context, *telegram.Client, any, int32) ([]telegram.NewMessage, error)) (items Items, err error) {
+	if page < 1 {
+		page = 1
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	restarting := page <= 1 && offset == 0
+	scope := offsetScope{prefix: fmt.Sprintf("list|%s|%d|", channel, limit)}
+	offset, ticket := beginOffsetRequest(scope, page, offset, restarting)
+	defer endOffsetRequest(ticket)
+	// Expired cursors retain the existing offset-zero fallback.
 	channelInfo, err := infos.handleChannelContext(ctx, channel)
 	if err != nil {
 		return items, err
-	}
-	if page <= 1 && offset == 0 {
-		handleOffset("clearPrefix", fmt.Sprintf("list|%s|%d|", channel, limit), 0)
-	}
-	if page > 1 && offset == 0 {
-		offset = handleOffset("get", fmt.Sprintf("list|%s|%d|%d", channel, limit, page), 0)
-		// 偏移量缓存过期（>1h）时 offset 回退为 0, 则从第 1 页重新开始, 不再报错
 	}
 
 	params := HandleMs{
@@ -732,46 +762,51 @@ func (infos *Infos) listWithMessages(channel string, page, limit int, offset int
 	}
 
 	msCache, err := fetch(params)
-	if errors.Is(err, errNoMessages) {
-		items.ID = channel
-		items.Item = []Item{}
-		return items, nil
+	if ctx.Err() != nil {
+		return items, ctx.Err()
 	}
-	if err != nil {
+	var ms []telegram.NewMessage
+	if err == nil {
+		ms = msCache.load()
+	} else if !errors.Is(err, errNoMessages) {
 		return items, err
 	}
 
-	ms := msCache.load()
 	lenMs := len(ms)
 	items.Item = make([]Item, 0, lenMs)
-
-	switch lenMs {
-	case 0:
-		items.ID = channel
-		return items, nil
-	case limit:
-		handleOffset("set", fmt.Sprintf("list|%s|%d|%d", channel, limit, page+1), ms[lenMs-1].ID)
-		items.HasMore = true
-	}
-
-	nextOffset := ms[lenMs-1].ID
-	tailGroup := int64(0)
-	if ms[lenMs-1].Message != nil {
-		tailGroup = ms[lenMs-1].Message.GroupedID
+	var nextOffset int32
+	var tailGroup int64
+	if lenMs > 0 {
+		items.HasMore = lenMs == limit
+		tail := ms[lenMs-1]
+		nextOffset = tail.ID
+		if tail.Message != nil {
+			tailGroup = tail.Message.GroupedID
+		}
 	}
 	mids := make(map[int32]bool)
+	type albumKey struct {
+		chatID  int64
+		groupID int64
+	}
+	expandedAlbums := make(map[albumKey]struct{})
 	maxNum := len(ms) - 1
 	TCPDead := false
 	for num, m := range ms {
-		if m.File == nil {
-			continue
+		if ctx.Err() != nil {
+			return items, ctx.Err()
 		}
-
 		if value, ok := mids[m.ID]; ok && value {
 			continue
 		}
 
-		if isVideoFile(m.File.Ext) && m.File.Size < filter {
+		groupBoundary := m.Message != nil && m.Message.GroupedID != 0 && (num == 0 || num == maxNum)
+		downloadable := hasDownloadableFile(m)
+		if !downloadable && !groupBoundary {
+			continue
+		}
+
+		if downloadable && !groupBoundary && isVideoFile(m.File.Ext) && m.File.Size < filter {
 			continue
 		}
 
@@ -784,9 +819,18 @@ func (infos *Infos) listWithMessages(channel string, page, limit int, offset int
 		}
 
 		if (num == 0 || num == maxNum) && m.Message != nil && m.Message.GroupedID != 0 {
+			key := albumKey{chatID: m.ChatID(), groupID: m.Message.GroupedID}
+			if _, expanded := expandedAlbums[key]; expanded {
+				if downloadable && !(offset > 0 && m.ID >= offset) && (!isVideoFile(m.File.Ext) || m.File.Size >= filter) && !mids[m.ID] {
+					mids[m.ID] = true
+					items.Item = append(items.Item, handleItem(m))
+				}
+				continue
+			}
 			medias := []telegram.NewMessage{m}
 			if m.Client != nil {
-				group, err := m.Client.GetMediaGroupContext(ctx, m.Peer, m.ID)
+				expandedAlbums[key] = struct{}{}
+				group, err := getMediaGroup(ctx, m.Client, m.Peer, m.ID)
 				if err != nil {
 					if ctx != nil && ctx.Err() != nil {
 						return items, ctx.Err()
@@ -801,7 +845,7 @@ func (infos *Infos) listWithMessages(channel string, page, limit int, offset int
 				if tailGroup != 0 && media.Message != nil && media.Message.GroupedID == tailGroup && media.ID > 0 && media.ID < nextOffset {
 					nextOffset = media.ID
 				}
-				if media.File == nil || (offset > 0 && media.ID >= offset) || mids[media.ID] {
+				if !hasDownloadableFile(media) || (offset > 0 && media.ID >= offset) || mids[media.ID] {
 					continue
 				}
 				if isVideoFile(media.File.Ext) && media.File.Size < filter {
@@ -817,11 +861,16 @@ func (infos *Infos) listWithMessages(channel string, page, limit int, offset int
 		}
 	}
 
-	if items.HasMore {
-		handleOffset("set", fmt.Sprintf("list|%s|%d|%d", channel, limit, page+1), nextOffset)
-	}
 	sortItems(items.Item, reverse)
 	items.ID = channel
+	if ctx.Err() != nil {
+		return items, ctx.Err()
+	}
+	if restarting || items.HasMore {
+		if err := publishOffsets(ctx, ticket, page+1, nextOffset, items.HasMore); err != nil {
+			return items, err
+		}
+	}
 
 	if TCPDead {
 		safeGo(func() {
@@ -841,18 +890,24 @@ func (infos *Infos) listWithMessages(channel string, page, limit int, offset int
 
 // search 在指定频道中搜索关键词并返回匹配的媒体文件列表
 func (infos *Infos) search(channel, keywords string, page, limit int, offset int32, filter int64, reverse bool, ctx context.Context) (items Items, err error) {
+	return infos.searchWithMessages(channel, keywords, page, limit, offset, filter, reverse, ctx, infos.handleMs)
+}
+
+func (infos *Infos) searchWithMessages(channel, keywords string, page, limit int, offset int32, filter int64, reverse bool, ctx context.Context, fetch func(HandleMs) (*MsCache, error)) (items Items, err error) {
+	if page < 1 {
+		page = 1
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	// Escape both fields so a literal | cannot be mistaken for a key separator.
+	scope := offsetScope{prefix: fmt.Sprintf("search|%s|%s|%d|", url.QueryEscape(channel), url.QueryEscape(keywords), limit)}
+	restarting := page <= 1 && offset == 0
+	offset, ticket := beginOffsetRequest(scope, page, offset, restarting)
+	defer endOffsetRequest(ticket)
 	channelInfo, err := infos.handleChannelContext(ctx, channel)
 	if err != nil {
 		return items, err
-	}
-
-	if page <= 1 && offset == 0 {
-		handleOffset("clearPrefix", fmt.Sprintf("search|%s|%s|%d|", channel, keywords, limit), 0)
-	}
-	if offset == 0 {
-		key := fmt.Sprintf("search|%s|%s|%d|%d", channel, keywords, limit, page)
-		offset = handleOffset("get", key, offset)
-		// 偏移量缓存过期（>1h）时 offset 回退为 0, 则从第 1 页重新开始, 不再报错
 	}
 
 	params := HandleMs{
@@ -865,8 +920,16 @@ func (infos *Infos) search(channel, keywords string, page, limit int, offset int
 		Cate:     "user",
 	}
 
-	msCache, err := infos.handleMs(params)
+	msCache, err := fetch(params)
+	if ctx.Err() != nil {
+		return items, ctx.Err()
+	}
 	if errors.Is(err, errNoMessages) {
+		if restarting {
+			if err := publishOffsets(ctx, ticket, page+1, 0, false); err != nil {
+				return items, err
+			}
+		}
 		items.ID = channel
 		items.Word = keywords
 		items.Item = []Item{}
@@ -879,19 +942,27 @@ func (infos *Infos) search(channel, keywords string, page, limit int, offset int
 	ms := msCache.load()
 	lenMs := len(ms)
 	items.Item = make([]Item, 0, lenMs)
+	var nextOffset int32
 	switch lenMs {
 	case 0:
+		if restarting {
+			if err := publishOffsets(ctx, ticket, page+1, 0, false); err != nil {
+				return items, err
+			}
+		}
 		items.ID = channel
 		items.Word = keywords
 		return items, nil
 	case limit:
-		key := fmt.Sprintf("search|%s|%s|%d|%d", channel, keywords, limit, page+1)
-		handleOffset("set", key, ms[lenMs-1].ID)
+		nextOffset = ms[lenMs-1].ID
 		items.HasMore = true
 	}
 
 	for _, m := range ms {
-		if m.File == nil {
+		if ctx.Err() != nil {
+			return items, ctx.Err()
+		}
+		if !hasDownloadableFile(m) {
 			continue
 		}
 
@@ -911,6 +982,14 @@ func (infos *Infos) search(channel, keywords string, page, limit int, offset int
 	items.ID = channel
 	items.Word = keywords
 	sortItems(items.Item, reverse)
+	if ctx.Err() != nil {
+		return items, ctx.Err()
+	}
+	if restarting || items.HasMore {
+		if err := publishOffsets(ctx, ticket, page+1, nextOffset, items.HasMore); err != nil {
+			return items, err
+		}
+	}
 	return items, nil
 }
 
@@ -922,7 +1001,13 @@ const listFreshTTL = 30 * time.Second
 // 返回约定: 成功时返回非 nil 的消息缓存; 失败时 err 非 nil,
 // 同时 result 仍是非 nil 的空 MsCache（load 得到空切片）。
 // 这样调用方即使漏检查 err, 也不会因 nil 指针 panic——见下预初始化。
-func (infos *Infos) handleMs(params HandleMs) (result *MsCache, err error) {
+func (infos *Infos) handleMs(params HandleMs) (*MsCache, error) {
+	return infos.handleMsWithMessages(params, func(client *telegram.Client, peer any, options *telegram.SearchOption) ([]telegram.NewMessage, error) {
+		return client.GetMessages(peer, options)
+	})
+}
+
+func (infos *Infos) handleMsWithMessages(params HandleMs, fetch func(*telegram.Client, any, *telegram.SearchOption) ([]telegram.NewMessage, error)) (result *MsCache, err error) {
 	if params.Ctx != nil && params.Ctx.Err() != nil {
 		return &MsCache{Cate: params.Cate}, params.Ctx.Err()
 	}
@@ -988,7 +1073,10 @@ func (infos *Infos) handleMs(params HandleMs) (result *MsCache, err error) {
 		if err != nil {
 			return result, err
 		}
-		channelInfo.value = params.CNames[0]
+		channelInfo.value = channel.CID
+		if channel.UserName != "" {
+			channelInfo.value = params.CNames[0]
+		}
 		channelInfo.Username = channel.UserName
 		params.CID = channel.CID
 		src = "name=" + channel.UserName
@@ -1019,7 +1107,7 @@ func (infos *Infos) handleMs(params HandleMs) (result *MsCache, err error) {
 	}
 
 	if params.Words != "" {
-		src += ", keywords=" + params.Words
+		src += ", has_keywords=true"
 	}
 
 	lenMIDs := len(params.MIDs)
@@ -1036,14 +1124,17 @@ func (infos *Infos) handleMs(params HandleMs) (result *MsCache, err error) {
 	kname := messageCacheKey(params, channelInfo.Username)
 
 	hit := false
-	infos.Mutex.RLock()
+	// Keep lookup, cancellation and recency updates under the same lock. A
+	// request canceled while waiting must not consume or refresh a snapshot.
+	infos.Mutex.Lock()
+	if params.Ctx != nil {
+		if err := params.Ctx.Err(); err != nil {
+			infos.Mutex.Unlock()
+			return result, err
+		}
+	}
 	cached, ok := infos.MsCache[kname]
-	infos.Mutex.RUnlock()
-
-	// hit 的判断与 cached.Time 的更新必须在同一把锁内完成：Time 可能被
-	// refreshMs 或流式下载完成后的缓存回写并发更新（Mes 本身是原子快照, 无需锁保护读取）
 	if ok {
-		infos.Mutex.Lock()
 		mes := cached.load()
 		if len(mes) > 0 {
 			if freshDo {
@@ -1056,13 +1147,13 @@ func (infos *Infos) handleMs(params HandleMs) (result *MsCache, err error) {
 				cached.Time = time.Now()
 			}
 		}
-		infos.Mutex.Unlock()
 	}
+	infos.Mutex.Unlock()
 
 	if hit {
 		result = cached
 		if debug {
-			log.Printf("命中消息缓存: %s", kname)
+			log.Printf("命中消息缓存: cate=%s cid=%d offset=%d limit=%d query=%t", params.Cate, params.CID, params.OffsetID, params.Limit, params.Words != "")
 		}
 	} else {
 		param := &telegram.SearchOption{
@@ -1073,7 +1164,10 @@ func (infos *Infos) handleMs(params HandleMs) (result *MsCache, err error) {
 			Context: params.Ctx,
 			Filter:  params.Filter,
 		}
-		ms, err := client.GetMessages(channelInfo.value, param)
+		ms, err := fetch(client, channelInfo.value, param)
+		if params.Ctx != nil && params.Ctx.Err() != nil {
+			return result, params.Ctx.Err()
+		}
 		if err != nil {
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return result, err
@@ -1097,25 +1191,24 @@ func (infos *Infos) handleMs(params HandleMs) (result *MsCache, err error) {
 			}
 			return result, err
 		}
-		result = &MsCache{Time: time.Now(), Cate: params.Cate, Username: channelInfo.Username}
-		result.setMes(ms)
-		if freshDo {
-			// 首页列表/搜索: 缓存一切非空结果（含不足一页的末尾页), 结合短 TTL 命中
-			if len(ms) > 0 {
-				infos.Mutex.Lock()
-				if evictOldestMsCache(infos.MsCache, infos.MaxMs) {
-					infos.MsCache[kname] = result
-				}
+		fetched := &MsCache{Cate: params.Cate, Username: channelInfo.Username}
+		fetched.setMes(ms)
+		// Check cancellation under the publication lock before returning the
+		// fetched snapshot or evicting another request's cached messages.
+		infos.Mutex.Lock()
+		if params.Ctx != nil {
+			if err := params.Ctx.Err(); err != nil {
 				infos.Mutex.Unlock()
+				return result, err
 			}
-		} else if len(ms) == params.Limit {
-			// 锚点请求（带 MIDs/OffsetID）仅在取满一页时缓存, 语义与修改前保持一致
-			infos.Mutex.Lock()
-			if evictOldestMsCache(infos.MsCache, infos.MaxMs) {
-				infos.MsCache[kname] = result
-			}
-			infos.Mutex.Unlock()
 		}
+		fetched.Time = time.Now()
+		result = fetched
+		// Cache nonempty homepages, but only full pages for anchor requests.
+		if (freshDo || len(ms) == params.Limit) && evictOldestMsCache(infos.MsCache, infos.MaxMs, kname) {
+			infos.MsCache[kname] = result
+		}
+		infos.Mutex.Unlock()
 	}
 
 	return result, nil
@@ -1123,32 +1216,46 @@ func (infos *Infos) handleMs(params HandleMs) (result *MsCache, err error) {
 
 // 刷新消息, 用于异步下载完成后的缓存更新
 // client 由调用方显式传入（而非读取共享的 infos.Client），避免并发请求下客户端选择互相覆盖
-func (infos *Infos) refreshMs(client *telegram.Client, version int64, params HandleMs, msCache *MsCache) (src telegram.NewMessage, err error) {
-	if params.Ctx != nil && params.Ctx.Err() != nil {
-		return src, params.Ctx.Err()
+func (infos *Infos) refreshMs(client *telegram.Client, version int64, params HandleMs, msCache *MsCache) (telegram.NewMessage, error) {
+	return infos.refreshMsWithMessages(client, version, params, msCache, func(ctx context.Context) ([]telegram.NewMessage, error) {
+		return client.GetMessages(params.CID, &telegram.SearchOption{
+			IDs:     params.MIDs,
+			Context: ctx,
+		})
+	})
+}
+
+func (infos *Infos) refreshMsWithMessages(client *telegram.Client, version int64, params HandleMs, msCache *MsCache, fetch func(context.Context) ([]telegram.NewMessage, error)) (src telegram.NewMessage, err error) {
+	ctx := params.Ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return src, err
 	}
 	debug := infos.Conf.Load().DeBUG
 
-	// 快速路径：版本已变化, 说明其它协程已完成刷新, 直接复用其结果。
-	// Version 与 Mes 均为原子操作且写入方先存快照再递增版本, 顺序一致保证读到新版本时必能读到新快照
-	if version != msCache.Version.Load() {
-		cur := msCache.load()
-		if len(cur) > 0 {
-			src = cur[0]
-			if debug {
-				log.Printf("文件引用已刷新, 直接使用新版本, cid=%d, mids=%v, name=%s, version=%d, newVersion=%d", params.CID, params.MIDs, src.File.Name, version, msCache.Version.Load())
-			}
-			return src, nil
-		}
-		log.Printf("文件引用已刷新, 但未获取到消息, cid=%d, mids=%v, version=%d, newVersion=%d", params.CID, params.MIDs, version, msCache.Version.Load())
-		return src, errors.New("未获取到消息")
+	// Keep the version check and its snapshot together, including while a
+	// canceled request has been waiting for the cache lock.
+	infos.Mutex.RLock()
+	if err := ctx.Err(); err != nil {
+		infos.Mutex.RUnlock()
+		return src, err
+	}
+	changed := version != msCache.Version.Load()
+	if changed {
+		src, err = firstRefreshedMessage(msCache.load())
+	}
+	infos.Mutex.RUnlock()
+	if changed {
+		return src, err
 	}
 
 	// 网络 IO 不持有全局锁, 避免阻塞其它所有依赖 infos.Mutex 的操作
-	ms, err := client.GetMessages(params.CID, &telegram.SearchOption{
-		IDs:     params.MIDs,
-		Context: params.Ctx,
-	})
+	ms, err := fetch(ctx)
+	if ctx.Err() != nil {
+		return src, ctx.Err()
+	}
 	if err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return src, err
@@ -1167,38 +1274,30 @@ func (infos *Infos) refreshMs(client *telegram.Client, version int64, params Han
 		log.Printf("刷新文件引用失败: %+v", err)
 		return src, err
 	}
-	if len(ms) == 0 {
-		err = errors.New("未获取到消息")
-		log.Printf("未获取到消息: cid=%v, mids=%v", params.CID, params.MIDs)
-		return src, err
-	}
-	src = ms[0]
-	if !src.IsMedia() {
-		err = errors.New("消息不包含媒体")
-		log.Printf("消息不包含媒体: cid=%v, mids=%v", params.CID, params.MIDs)
-		return src, err
-	}
-
 	// 回写前再次校验版本：拉取期间其它协程可能已完成刷新/回写, 此时应丢弃本次结果, 采用更新版本
 	infos.Mutex.Lock()
 	defer infos.Mutex.Unlock()
-	if version != msCache.Version.Load() {
-		if cur := msCache.load(); len(cur) > 0 {
-			src = cur[0]
-			if debug {
-				log.Printf("文件引用已刷新, 直接使用新版本, cid=%d, mids=%v, name=%s, version=%d, newVersion=%d", params.CID, params.MIDs, src.File.Name, version, msCache.Version.Load())
-			}
-		}
-		return src, nil
+	if err := ctx.Err(); err != nil {
+		return src, err
 	}
+	if version != msCache.Version.Load() {
+		return firstRefreshedMessage(msCache.load())
+	}
+	src, err = firstRefreshedMessage(ms)
+	if err != nil {
+		return src, err
+	}
+
 	msCache.setMes(ms)
 	msCache.Time = time.Now()
 	msCache.Version.Add(1)
 	if debug {
-		log.Printf("缓存数据更新, cid=%d, mids=%v, name=%s, version=%d", params.CID, params.MIDs, src.File.Name, msCache.Version.Load())
+		log.Printf("缓存数据更新, cid=%d, mids=%v, version=%d", params.CID, params.MIDs, msCache.Version.Load())
 	}
 	return src, nil
 }
+
+const channelIDOffset int64 = -1000000000000
 
 // handleChannel 处理频道ID, 返回 InputPeer
 func (infos *Infos) handleChannel(channel string, hash ...int64) (result ChannelInfo, err error) {
@@ -1218,13 +1317,21 @@ func (infos *Infos) handleChannelContext(ctx context.Context, channel string, ha
 	if !ok {
 		src := strings.TrimPrefix(channel, "@")
 		if isAllNumber(src) {
-			src = strings.TrimPrefix(src, "-100")
 			cid, err := strconv.ParseInt(src, 10, 64)
 			if err != nil {
 				log.Printf("频道 %s 解析失败: %+v", channel, err)
 				return result, err
 			}
-			result.CID = cid
+			// Keep the Bot API channel marker for later GetMessages lookups;
+			// a bare positive ID can resolve to a user instead. The peer itself
+			// needs the raw channel ID, using the library's fixed offset.
+			if cid < channelIDOffset {
+				cid = channelIDOffset - cid
+			}
+			if cid <= 0 || cid > math.MaxInt64+channelIDOffset+1 {
+				return result, errors.New("频道 ID 超出有效范围")
+			}
+			result.CID = channelIDOffset - cid
 			if len(hash) > 0 && hash[0] != 0 {
 				result.Hash = hash[0]
 			} else {
@@ -1262,8 +1369,8 @@ func (infos *Infos) handleChannelContext(ctx context.Context, channel string, ha
 			result.Peer = values
 			switch value := values.(type) {
 			case *telegram.InputPeerChannel:
-				// 匹配到频道
-				result.CID = value.ChannelID
+				// Preserve the channel marker when list/search pass only CID.
+				result.CID = channelIDOffset - value.ChannelID
 				result.Hash = value.AccessHash
 				result.Peer = value
 			case *telegram.InputPeerUser:
@@ -1283,20 +1390,28 @@ func (infos *Infos) handleChannelContext(ctx context.Context, channel string, ha
 			default:
 				return result, errors.New("未知或不支持的 Peer 类型")
 			}
-			result.Time = time.Now()
 			infos.Mutex.Lock()
-			if evictOldestChannelCache(infos.ChannelID, infos.MaxChannel) {
+			if err := ctx.Err(); err != nil {
+				infos.Mutex.Unlock()
+				return result, err
+			}
+			result.Time = time.Now()
+			if evictOldestChannelCache(infos.ChannelID, infos.MaxChannel, channel) {
 				infos.ChannelID[channel] = &result
 			}
 			infos.Mutex.Unlock()
 		}
 	} else {
 		infos.Mutex.Lock()
+		if err := ctx.Err(); err != nil {
+			infos.Mutex.Unlock()
+			return result, err
+		}
 		cache.Time = time.Now()
 		result = *cache
 		infos.Mutex.Unlock()
 		if infos.Conf.Load().DeBUG {
-			log.Printf("命中频道缓存: %s", channel)
+			log.Printf("命中频道缓存: %q", channel)
 		}
 	}
 	return result, nil
@@ -1310,15 +1425,25 @@ func (infos *Infos) handleChannelContext(ctx context.Context, channel string, ha
 // 由"实际拉取到的原始评论条数是否达到 limit"判断——不能用追加到 ms 后的条数判断, 因为其中非媒体消息会被过滤掉。
 // page 的续传方式对齐 search()：offset==0 时按频道、帖子、页号和页大小查缓存拿到真实游标，
 // 不在缓存里且 page>1 说明跳页请求，直接报错（不能像 page=1 那样从头拉取）
-func (infos *Infos) handleComments(mid, offset int32, page, limit int, base []telegram.NewMessage, contexts ...context.Context) (ms []telegram.NewMessage, hasMore bool, err error) {
+func (infos *Infos) handleComments(mid, offset int32, page, limit int, base []telegram.NewMessage, contexts ...context.Context) ([]telegram.NewMessage, bool, error) {
 	ctx := context.Background()
 	if len(contexts) > 0 && contexts[0] != nil {
 		ctx = contexts[0]
 	}
+	return infos.handleCommentsWithReplies(mid, offset, page, limit, base, ctx,
+		func(ctx context.Context, client *telegram.Client, params *telegram.MessagesGetRepliesParams) (any, error) {
+			return client.MakeRequest(ctx, params)
+		})
+}
+
+func (infos *Infos) handleCommentsWithReplies(mid, offset int32, page, limit int, base []telegram.NewMessage, ctx context.Context, fetch func(context.Context, *telegram.Client, *telegram.MessagesGetRepliesParams) (any, error)) ([]telegram.NewMessage, bool, error) {
+	if page < 1 {
+		page = 1
+	}
 	if err := ctx.Err(); err != nil {
 		return base, false, err
 	}
-	ms = base
+	ms := base
 	if len(ms) == 0 {
 		return ms, false, errors.New("未找到消息")
 	}
@@ -1327,47 +1452,53 @@ func (infos *Infos) handleComments(mid, offset int32, page, limit int, base []te
 	}
 
 	src := ms[0]
-	cid := src.ChatID()
-	if src.Channel != nil {
-		cid = src.Channel.ID
-	}
-	if offset == 0 {
-		key := fmt.Sprintf("comments|%d|%d|%d|%d", cid, mid, page, limit)
-		offset = handleOffset("get", key, offset)
-		if page > 1 && offset == 0 {
-			return ms, false, errors.New("未找到匹配消息")
-		}
-	}
-
 	if src.Message == nil {
 		return ms, false, errors.New("消息内容无效")
 	}
-	if src.Message.Replies != nil && src.Message.Replies.ChannelID != 0 {
+	identityCID, _ := conversationIdentity(src)
+	cid := identityCID
+	if cid < channelIDOffset {
+		cid = channelIDOffset - cid
+	}
+	hasReplies := src.Message.Replies != nil && src.Message.Replies.ChannelID != 0
+	if hasReplies {
 		if src.Channel == nil {
 			return ms, false, errors.New("评论锚点缺少频道信息")
 		}
-		username := src.Channel.Username
-		if username == "" {
-			username = strconv.FormatInt(src.Channel.ID, 10)
+		expectedCID, ok := channelCID(src.Channel.ID)
+		if !ok || identityCID != expectedCID {
+			return ms, false, errors.New("评论锚点的频道信息不匹配")
 		}
-		channelInfo, err := infos.handleChannelContext(ctx, username)
-		if err != nil {
-			log.Printf("获取频道失败: %+v", err)
-			return ms, false, err
-		}
-		if channelInfo.Hash == 0 && src.Channel.AccessHash != 0 {
-			channelInfo.Hash = src.Channel.AccessHash
-			channelInfo.Peer = &telegram.InputPeerChannel{
-				ChannelID:  src.Channel.ID,
-				AccessHash: channelInfo.Hash,
-			}
-		}
+	}
+	restarting := page <= 1 && offset == 0
+	scope := offsetScope{prefix: fmt.Sprintf("comments|%d|%d|", cid, mid), suffix: "|" + strconv.Itoa(limit)}
+	offset, ticket := beginOffsetRequest(scope, page, offset, restarting)
+	defer endOffsetRequest(ticket)
+	if page > 1 && offset == 0 {
+		return ms, false, errors.New("未找到匹配消息")
+	}
+
+	if hasReplies {
 		client := infos.UserClient.Load()
 		if client == nil {
 			return ms, false, errors.New("UserBot 客户端未就绪")
 		}
-		raw, err := client.MakeRequest(ctx, &telegram.MessagesGetRepliesParams{
-			Peer:     channelInfo.Peer,
+		// A username may have moved to another peer since the anchor was
+		// fetched. Keep the post ID bound to its original channel instead.
+		peer := &telegram.InputPeerChannel{ChannelID: cid, AccessHash: src.Channel.AccessHash}
+		if peer.AccessHash == 0 {
+			resolved, err := client.ResolvePeerContext(ctx, identityCID)
+			if err != nil {
+				return ms, false, err
+			}
+			channel, ok := resolved.(*telegram.InputPeerChannel)
+			if !ok || channel == nil || channel.ChannelID != cid {
+				return ms, false, errors.New("评论锚点的频道解析不匹配")
+			}
+			peer = channel
+		}
+		raw, err := fetch(ctx, client, &telegram.MessagesGetRepliesParams{
+			Peer:     peer,
 			Limit:    int32(limit),
 			OffsetID: offset,
 			MsgID:    mid,
@@ -1404,32 +1535,47 @@ func (infos *Infos) handleComments(mid, offset int32, page, limit int, base []te
 		// 使得 item.CID 缺失或不正确，播放时后端按 cid+mid 找不到对应媒体。
 		var newMs []telegram.Message
 		var chats []telegram.Chat
+		var users []telegram.User
 		switch v := results.(type) {
 		case *telegram.MessagesMessagesSlice:
-			newMs, chats = v.Messages, v.Chats
+			newMs, chats, users = v.Messages, v.Chats, v.Users
 		case *telegram.MessagesChannelMessages:
-			newMs, chats = v.Messages, v.Chats
+			newMs, chats, users = v.Messages, v.Chats, v.Users
 		case *telegram.MessagesMessagesObj:
-			newMs, chats = v.Messages, v.Chats
+			newMs, chats, users = v.Messages, v.Chats, v.Users
 		default:
 			log.Printf("收到未知的底层具体类型: %T, %v", v, v)
 		}
 
-		ms, hasMore, err = appendCommentsPageContext(ctx, client, ms, newMs, chats, mid, page, limit)
-		if err != nil {
+		if len(users) > 0 {
+			if err := ctx.Err(); err != nil {
+				return ms, false, err
+			}
+			// PackMessagesContext resolves authors through the peer cache.
+			// Reuse users supplied with this reply page before any cold lookup.
+			client.Cache.UpdatePeersToCache(users, nil)
+		}
+		return appendCommentsPageContext(ctx, client, ms, newMs, chats, mid, page, limit, ticket)
+	}
+	if err := ctx.Err(); err != nil {
+		return ms, false, err
+	}
+	if restarting {
+		if err := publishOffsets(ctx, ticket, page+1, 0, false); err != nil {
 			return ms, false, err
 		}
 	}
-	return ms, hasMore, nil
+	return ms, false, nil
 }
 
-// appendCommentsPage 合并已获取的评论页，缓存续传游标，并保持 base 快照只读。
+// appendCommentsPage 合并已获取的评论页，并保持 base 快照只读。
 func appendCommentsPage(client *telegram.Client, base []telegram.NewMessage, newMs []telegram.Message, chats []telegram.Chat, mid int32, page, limit int) (ms []telegram.NewMessage, hasMore bool) {
-	ms, hasMore, _ = appendCommentsPageContext(context.Background(), client, base, newMs, chats, mid, page, limit)
+	ms, hasMore, _ = appendCommentsPageContext(context.Background(), client, base, newMs, chats, mid, page, limit, offsetTicket{})
 	return ms, hasMore
 }
 
-func appendCommentsPageContext(ctx context.Context, client *telegram.Client, base []telegram.NewMessage, newMs []telegram.Message, chats []telegram.Chat, mid int32, page, limit int) (ms []telegram.NewMessage, hasMore bool, err error) {
+// appendCommentsPageContext 合并已获取的评论页，发布续传游标，并保持 base 快照只读。
+func appendCommentsPageContext(ctx context.Context, client *telegram.Client, base []telegram.NewMessage, newMs []telegram.Message, chats []telegram.Chat, mid int32, page, limit int, ticket offsetTicket) (ms []telegram.NewMessage, hasMore bool, err error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1437,7 +1583,15 @@ func appendCommentsPageContext(ctx context.Context, client *telegram.Client, bas
 		return base, false, err
 	}
 	src := base[0]
-	cid := src.Channel.ID
+	cid := int64(0)
+	if src.Channel != nil {
+		cid = src.Channel.ID
+	}
+	if ticket.scope.prefix == "" {
+		scope := offsetScope{prefix: fmt.Sprintf("comments|%d|%d|", cid, mid), suffix: "|" + strconv.Itoa(limit)}
+		_, ticket = beginOffsetRequest(scope, page, 0, false)
+		defer endOffsetRequest(ticket)
+	}
 	discussionID := src.Message.Replies.ChannelID
 	var discussionChannel *telegram.Channel
 	for _, ch := range chats {
@@ -1456,7 +1610,7 @@ func appendCommentsPageContext(ctx context.Context, client *telegram.Client, bas
 		return base, false, err
 	}
 	for _, nm := range packed {
-		if !nm.IsMedia() {
+		if !hasDownloadableFile(*nm) {
 			continue
 		}
 		if nm.Channel == nil || nm.Channel.ID != discussionID {
@@ -1475,9 +1629,18 @@ func appendCommentsPageContext(ctx context.Context, client *telegram.Client, bas
 		ms = append(ms, *nm)
 	}
 
-	if hasMore && len(packed) > 0 {
-		key := fmt.Sprintf("comments|%d|%d|%d|%d", cid, mid, page+1, limit)
-		handleOffset("set", key, packed[len(packed)-1].ID)
+	if err := ctx.Err(); err != nil {
+		return base, false, err
+	}
+	hasNext := hasMore && len(packed) > 0
+	if ticket.restarting || hasNext {
+		var nextOffset int32
+		if hasNext {
+			nextOffset = packed[len(packed)-1].ID
+		}
+		if err := publishOffsets(ctx, ticket, page+1, nextOffset, hasNext); err != nil {
+			return base, false, err
+		}
 	}
 	return ms, hasMore, nil
 }
@@ -1519,6 +1682,54 @@ func handleLinks(res HackLink, item Item) (link string, err error) {
 	return link, nil
 }
 
+// channelCID converts a raw channel ID into the marked Bot API form. A bare
+// positive ID can be mistaken for a user, so only values that survive the
+// conversion are accepted.
+func channelCID(raw int64) (int64, bool) {
+	if raw <= 0 || raw > math.MaxInt64+channelIDOffset+1 {
+		return 0, false
+	}
+	return channelIDOffset - raw, true
+}
+
+// conversationIdentity prefers the typed message peer over channel metadata so
+// one message keeps one identity form whether or not metadata was packed. The
+// username is only reused when it belongs to that same channel.
+func conversationIdentity(m telegram.NewMessage) (cid int64, username string) {
+	if m.Message != nil && m.Message.PeerID != nil {
+		switch peer := m.Message.PeerID.(type) {
+		case *telegram.PeerChannel:
+			if peer != nil {
+				converted, ok := channelCID(peer.ChannelID)
+				if !ok {
+					return 0, ""
+				}
+				if m.Channel != nil && m.Channel.ID == peer.ChannelID {
+					return converted, m.Channel.Username
+				}
+				return converted, ""
+			}
+			return 0, ""
+		case *telegram.PeerChat:
+			if peer != nil && peer.ChatID > 0 {
+				return -peer.ChatID, ""
+			}
+			return 0, ""
+		case *telegram.PeerUser:
+			if peer != nil && peer.UserID > 0 {
+				return peer.UserID, ""
+			}
+			return 0, ""
+		}
+	}
+	if m.Channel != nil {
+		if converted, ok := channelCID(m.Channel.ID); ok {
+			return converted, m.Channel.Username
+		}
+	}
+	return 0, ""
+}
+
 // handleItem 处理消息媒体, 返回 Item
 func handleItem(m telegram.NewMessage) (item Item) {
 	if m.File == nil {
@@ -1548,12 +1759,7 @@ func handleItem(m telegram.NewMessage) (item Item) {
 	item.Src = src
 	item.Name = name
 	item.Size = m.File.Size
-	if m.Channel != nil {
-		item.CID = m.Channel.ID
-		item.Username = m.Channel.Username
-	} else {
-		item.CID = m.ChannelID()
-	}
+	item.CID, item.Username = conversationIdentity(m)
 	item.MID = m.ID
 	if m.Message != nil {
 		item.Date = m.Message.Date

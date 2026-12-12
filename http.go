@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"path/filepath"
@@ -29,7 +30,11 @@ func writeResChunk(w http.ResponseWriter, content []byte, now func() time.Time) 
 	if err != nil && !errors.Is(err, http.ErrNotSupported) {
 		return 0, err
 	}
-	return w.Write(content)
+	n, err := w.Write(content)
+	if err == nil && n != len(content) {
+		err = io.ErrShortWrite
+	}
+	return n, err
 }
 
 // handleMain 是 HTTP 服务的主分发函数, 根据路径路由到不同的处理器
@@ -158,6 +163,8 @@ func handleParams(r *http.Request) (result Params, err error) {
 	for _, value := range values {
 		value = strings.TrimSpace(value)
 		if value == "" {
+			// Empty entries still occupy their channel's filter position.
+			result.Filters = append(result.Filters, 0)
 			continue
 		}
 		size, err := convertSize(value)
@@ -243,10 +250,10 @@ func handleRanHeader(src string, size int64) (start, end int64, status int) {
 		return 0, size - 1, http.StatusOK
 	}
 	src = strings.TrimSpace(src)
-	if !strings.HasPrefix(src, "bytes=") {
+	if len(src) < len("bytes=") || !strings.EqualFold(src[:len("bytes=")], "bytes=") {
 		return 0, size - 1, http.StatusOK
 	}
-	src = strings.TrimPrefix(src, "bytes=")
+	src = src[len("bytes="):]
 	if strings.Contains(src, ",") {
 		return 0, size - 1, http.StatusOK
 	}
@@ -347,6 +354,14 @@ func downloadMessageParams(params HandleMs, src telegram.NewMessage, cate string
 }
 
 func handlePic(w http.ResponseWriter, r *http.Request) {
+	handlePicWithMessages(w, r, infos.handleMs)
+}
+
+func handlePicWithMessages(w http.ResponseWriter, r *http.Request, fetch func(HandleMs) (*MsCache, error)) {
+	handlePicWithDownload(w, r, fetch, infos.downloadMediaR)
+}
+
+func handlePicWithDownload(w http.ResponseWriter, r *http.Request, fetch func(HandleMs) (*MsCache, error), download func(http.ResponseWriter, *telegram.Client, string, *telegram.NewMessage, HandleMs, *MsCache, *bytes.Buffer, *telegram.DownloadOptions, string, ...*streamRequestTrace) bool) {
 	if !requireHTTPMethod(w, r, http.MethodGet) {
 		return
 	}
@@ -373,40 +388,43 @@ func handlePic(w http.ResponseWriter, r *http.Request) {
 		Limit:  1,
 	}
 
-	msCache, err := infos.handleMs(param)
+	msCache, err := fetch(param)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
+		if r.Context().Err() == nil {
+			http.Error(w, err.Error(), http.StatusNotFound)
+		}
+		return
+	}
+	if r.Context().Err() != nil {
 		return
 	}
 	ms := msCache.load()
 	cate := msCache.Cate
-	client := infos.cateClient(cate)
 
 	if len(ms) == 0 {
 		http.Error(w, "未获取到消息", http.StatusBadRequest)
 		return
 	}
-	if client == nil {
-		http.Error(w, "对应客户端未就绪", http.StatusServiceUnavailable)
-		return
-	}
 
 	src := ms[0]
 	param = downloadMessageParams(param, src, cate)
-	stat := infos.connectStat(cate)
 
 	// 从媒体中查找最大的 PhotoSize
 	var actualThumb telegram.PhotoSize
 	var maxSize int32
+	var embeddedThumb []byte
 
 	switchMax := func(s telegram.PhotoSize) {
 		switch sz := s.(type) {
 		case *telegram.PhotoSizeObj:
-			if sz.Size > maxSize {
+			if sz != nil && sz.Size > maxSize {
 				maxSize = sz.Size
 				actualThumb = sz
 			}
 		case *telegram.PhotoSizeProgressive:
+			if sz == nil {
+				return
+			}
 			var sMax int32
 			for _, m := range sz.Sizes {
 				if m > sMax {
@@ -416,6 +434,10 @@ func handlePic(w http.ResponseWriter, r *http.Request) {
 			if sMax > maxSize {
 				maxSize = sMax
 				actualThumb = sz
+			}
+		case *telegram.PhotoCachedSize:
+			if sz != nil && len(sz.Bytes) > len(embeddedThumb) {
+				embeddedThumb = sz.Bytes
 			}
 		}
 	}
@@ -440,17 +462,36 @@ func handlePic(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if actualThumb == nil {
+		if len(embeddedThumb) > 0 {
+			if r.Context().Err() != nil {
+				return
+			}
+			w.Header().Set("Content-Type", http.DetectContentType(embeddedThumb))
+			w.Header().Set("Content-Length", strconv.Itoa(len(embeddedThumb)))
+			if n, err := writeResChunk(w, embeddedThumb, time.Now); err != nil {
+				log.Printf("写入长度 %d 的内嵌缩略图失败: %+v", n, err)
+			}
+			return
+		}
 		http.Error(w, "未找到缩略图", http.StatusNotFound)
 		return
 	}
 
+	// Embedded thumbnails above need only the acquired message snapshot.
+	// Resolve a client only when a thumbnail still needs a Telegram download.
+	client := infos.cateClient(cate)
+	if client == nil {
+		http.Error(w, "对应客户端未就绪", http.StatusServiceUnavailable)
+		return
+	}
+	stat := infos.connectStat(cate)
 	clientIP := handleClientIP(r)
-	log.Printf("正在处理来自 %s 的请求, 开始下载封面, cid=%d, mid=%d, name=%s", clientIP, params.CID, params.MID, src.File.Name)
+	log.Printf("正在处理来自 %s 的请求, 开始下载封面, cid=%d, mid=%d, name=%q", clientIP, params.CID, params.MID, src.File.Name)
 
 	buf := new(bytes.Buffer)
 	// 下载→引用过期刷新→TCP 断开唤醒的公共重试逻辑, 与 handleStream 小文件分支共用
 	// 封面使用普通 DC 端点, 避免 media DC 不可达时握手超时后才回退。
-	if !infos.downloadMediaR(w, client, cate, &src, param, msCache, buf, &telegram.DownloadOptions{
+	if !download(w, client, cate, &src, param, msCache, buf, &telegram.DownloadOptions{
 		NoMediaDC: true,
 		ThumbOnly: true,
 		ThumbSize: actualThumb,
@@ -459,49 +500,219 @@ func handlePic(w http.ResponseWriter, r *http.Request) {
 	}, "下载封面失败: 文件引用持续过期") {
 		return
 	}
+	if r.Context().Err() != nil {
+		return
+	}
 
 	stat.touch()
-	w.Header().Set("Content-Type", "image/jpeg")
+	w.Header().Set("Content-Type", http.DetectContentType(buf.Bytes()))
 	w.Header().Set("Content-Length", strconv.Itoa(buf.Len()))
 	if n, err := w.Write(buf.Bytes()); err != nil {
 		log.Printf("写入长度 %d 的响应体失败: %+v", n, err)
 	}
 }
 
-// downloadMediaR 下载媒体到 buf, 引用过期自动刷新引用重试、TCP 断开标记失败并异步唤醒主连接。
-// 成功返回 true; 失败时已将错误写入 HTTP 响应并返回 false。handlePic 与 handleStream 小文件分支共用。
-func (infos *Infos) downloadMediaR(w http.ResponseWriter, client *telegram.Client, cate string, src *telegram.NewMessage, param HandleMs, msCache *MsCache, buf *bytes.Buffer, opts *telegram.DownloadOptions, failSrc string) bool {
-	maxCount := 2
-	for count := 1; count <= maxCount; count++ {
-		version := msCache.Version.Load()
-		_, err := client.DownloadMedia(src.Media(), opts)
+type mediaRangeDownloadFunc func(context.Context, telegram.MessageMedia, int64, int64) ([]byte, error)
+type mediaRangeRefreshFunc func(context.Context, int64) (telegram.NewMessage, error)
+
+type mediaRangeRefreshError struct{ err error }
+
+func (err mediaRangeRefreshError) Error() string { return err.err.Error() }
+func (err mediaRangeRefreshError) Unwrap() error { return err.err }
+
+type mediaRangeRetriesExhaustedError struct{ message string }
+
+func (err mediaRangeRetriesExhaustedError) Error() string { return err.message }
+
+func shouldDownloadRangeDirectly(status int, start, end, size int64) bool {
+	return status == http.StatusPartialContent && size > 0 && start >= 0 && end >= start && end < size && end-start+1 < size
+}
+
+// downloadMediaRangeWithRetry downloads one strict subrange, refreshing only an
+// expired reference and refusing both changed media and short upstream data.
+func downloadMediaRangeWithRetry(ctx context.Context, src *telegram.NewMessage, start, end int64, version int64, failSrc string, download mediaRangeDownloadFunc, refresh mediaRangeRefreshFunc) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if src == nil || start < 0 || end < start {
+		return nil, errors.New("无效的媒体范围")
+	}
+	if end == start {
+		return []byte{}, nil
+	}
+	if download == nil {
+		return nil, errors.New("媒体范围下载器未就绪")
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		content, err := download(ctx, src.Media(), start, end)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		if err == nil {
+			if int64(len(content)) != end-start {
+				return nil, fmt.Errorf("下载内容长度与请求范围不符: %w", io.ErrUnexpectedEOF)
+			}
+			return content, nil
+		}
+		if !telegram.MatchError(err, "FILE_REFERENCE_EXPIRED") {
+			return nil, err
+		}
+		if attempt == 1 {
+			return nil, mediaRangeRetriesExhaustedError{message: failSrc}
+		}
+		if refresh == nil {
+			return nil, mediaRangeRefreshError{err: err}
+		}
+		refreshed, refreshErr := refresh(ctx, version)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if refreshErr != nil {
+			return nil, mediaRangeRefreshError{err: refreshErr}
+		}
+		if err := validateMediaRenewal(src.Media(), refreshed.Media()); err != nil {
+			return nil, err
+		}
+		*src = refreshed
+	}
+	return nil, mediaRangeRetriesExhaustedError{message: failSrc}
+}
+
+func serveSmallDirectRange(w http.ResponseWriter, r *http.Request, trace *streamRequestTrace, rangeStatus int, start, end, size int64, version int64, src *telegram.NewMessage, failSrc string, download mediaRangeDownloadFunc, refresh mediaRangeRefreshFunc, onSuccess func(), onDownloadFailure func(error)) bool {
+	if !shouldDownloadRangeDirectly(rangeStatus, start, end, size) {
+		return false
+	}
+	content, err := downloadMediaRangeWithRetry(r.Context(), src, start, end+1, version, failSrc, download, refresh)
+	if err != nil {
+		trace.fail("upstream", err)
+		if r.Context().Err() != nil || errors.Is(err, context.Canceled) {
 			return true
 		}
-		if (opts != nil && opts.Ctx != nil && opts.Ctx.Err() != nil) || (param.Ctx != nil && param.Ctx.Err() != nil) {
+		switch {
+		case errors.Is(err, errMediaChanged):
+			http.Error(w, err.Error(), http.StatusConflict)
+		case errors.Is(err, io.ErrUnexpectedEOF):
+			http.Error(w, err.Error(), http.StatusBadGateway)
+		case errors.Is(err, telegram.ErrWorkerTCPDead):
+			http.Error(w, "下载失败, 连接已断开", http.StatusInternalServerError)
+		default:
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			var refreshErr mediaRangeRefreshError
+			var exhaustedErr mediaRangeRetriesExhaustedError
+			if onDownloadFailure != nil && !errors.As(err, &refreshErr) && !errors.As(err, &exhaustedErr) {
+				onDownloadFailure(err)
+			}
+		}
+		return true
+	}
+	if onSuccess != nil {
+		onSuccess()
+	}
+	writeRanHeaders(w, start, end, size, rangeStatus)
+	if err := trace.write(w, content); err != nil {
+		return true
+	}
+	trace.complete()
+	return true
+}
+
+// downloadMediaR 下载媒体到 buf, 引用过期自动刷新引用重试、TCP 断开标记失败并异步唤醒主连接。
+// 成功返回 true; 失败时已将错误写入 HTTP 响应并返回 false。handlePic 与 handleStream 小文件分支共用。
+func (infos *Infos) downloadMediaR(w http.ResponseWriter, client *telegram.Client, cate string, src *telegram.NewMessage, param HandleMs, msCache *MsCache, buf *bytes.Buffer, opts *telegram.DownloadOptions, failSrc string, traces ...*streamRequestTrace) bool {
+	return infos.downloadMediaWithRetry(w, client, cate, src, param, msCache, buf, opts, failSrc,
+		func(media telegram.MessageMedia, options *telegram.DownloadOptions) error {
+			_, err := client.DownloadMedia(media, options)
+			return err
+		},
+		func(version int64) (telegram.NewMessage, error) {
+			return infos.refreshMs(client, version, param, msCache)
+		}, traces...)
+}
+
+func (infos *Infos) downloadMediaWithRetry(w http.ResponseWriter, client *telegram.Client, cate string, src *telegram.NewMessage, param HandleMs, msCache *MsCache, buf *bytes.Buffer, opts *telegram.DownloadOptions, failSrc string, download func(telegram.MessageMedia, *telegram.DownloadOptions) error, refresh func(int64) (telegram.NewMessage, error), traces ...*streamRequestTrace) bool {
+	fail := func(err error) {
+		if len(traces) > 0 && traces[0] != nil {
+			traces[0].fail("upstream", err)
+		}
+	}
+	requestError := func(err error) error {
+		if opts != nil && opts.Ctx != nil {
+			if ctxErr := opts.Ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+		}
+		if param.Ctx != nil {
+			if ctxErr := param.Ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+		}
+		if errors.Is(err, context.Canceled) {
+			return err
+		}
+		return nil
+	}
+	maxCount := 2
+	for count := 1; count <= maxCount; count++ {
+		if err := requestError(nil); err != nil {
+			fail(err)
 			return false
+		}
+		version := msCache.Version.Load()
+		err := download(src.Media(), opts)
+		if err := requestError(err); err != nil {
+			fail(err)
+			return false
+		}
+		if err == nil {
+			return true
 		}
 		switch {
 		case telegram.MatchError(err, "FILE_REFERENCE_EXPIRED"):
 			if infos.Conf.Load().DeBUG {
-				log.Printf("引用过期, 正在尝试刷新文件引用, cid=%d, mid=%d, name=%s", param.CID, param.MIDs[0], src.File.Name)
+				log.Printf("引用过期, 正在尝试刷新文件引用, cid=%d, mid=%d, name=%q", param.CID, param.MIDs[0], src.File.Name)
 			}
-			newSrc, err := infos.refreshMs(client, version, param, msCache)
-			if err != nil {
-				http.Error(w, err.Error(), http.StatusInternalServerError)
+			newSrc, refreshErr := refresh(version)
+			if err := requestError(refreshErr); err != nil {
+				fail(err)
+				return false
+			}
+			if refreshErr != nil {
+				fail(refreshErr)
+				http.Error(w, refreshErr.Error(), http.StatusInternalServerError)
 				return false
 			}
 			if err := validateMediaRenewal(src.Media(), newSrc.Media()); err != nil {
+				if cancelErr := requestError(err); cancelErr != nil {
+					fail(cancelErr)
+					return false
+				}
+				fail(err)
 				http.Error(w, err.Error(), http.StatusConflict)
 				return false
 			}
 			*src = newSrc
 			buf.Reset()
 		case errors.Is(err, telegram.ErrWorkerTCPDead):
+			if cancelErr := requestError(err); cancelErr != nil {
+				fail(cancelErr)
+				return false
+			}
 			// 下载连接与主客户端隔离, 池内连接会自行重建, 无需唤醒主连接
+			fail(err)
 			http.Error(w, "下载失败, 连接已断开", http.StatusInternalServerError)
 			return false
 		default:
+			if cancelErr := requestError(err); cancelErr != nil {
+				fail(cancelErr)
+				return false
+			}
+			fail(err)
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			stat := infos.connectStat(cate)
 			safeGo(func() {
@@ -517,6 +728,11 @@ func (infos *Infos) downloadMediaR(w http.ResponseWriter, client *telegram.Clien
 			return false
 		}
 	}
+	if err := requestError(nil); err != nil {
+		fail(err)
+		return false
+	}
+	fail(errors.New(failSrc))
 	http.Error(w, failSrc, http.StatusInternalServerError)
 	return false
 }
@@ -604,7 +820,7 @@ func handleList(w http.ResponseWriter, r *http.Request) {
 
 			item, err := infos.list(channel, params.Page, params.Limit, params.Offset, filter, params.Reverse, r.Context())
 			if err != nil {
-				log.Printf("获取频道 %s 的文件列表失败: %+v", channel, err)
+				log.Printf("获取频道 %q 的文件列表失败: %+v", channel, err)
 				results[num] = channelResult{err: err}
 				return
 			}
@@ -612,6 +828,9 @@ func handleList(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	workerPool.Wait()
+	if r.Context().Err() != nil {
+		return
+	}
 
 	var items struct {
 		HasMore bool    `json:"more"`
@@ -663,13 +882,14 @@ func handleLink(w http.ResponseWriter, r *http.Request) {
 	}
 
 	src := params.Link
-	if src == "" || !strings.HasPrefix(src, "http") {
+	if src == "" || !strings.HasPrefix(strings.ToLower(src), "http") {
 		http.Error(w, "无效的链接", http.StatusBadRequest)
 		return
 	}
 
 	clientIP := handleClientIP(r)
-	log.Printf("正在处理来自 %s 的请求, 开始提取直链, link=%s", clientIP, src)
+	matches := findTelegramLinks(src)
+	log.Printf("正在处理来自 %s 的请求, 开始提取直链, links=%d", clientIP, len(matches))
 
 	// 3. 正则匹配并解析链接, 逐条提取, 单条失败不影响其余链接
 	res.UID = params.UID
@@ -678,9 +898,15 @@ func handleLink(w http.ResponseWriter, r *http.Request) {
 	res.Offset = params.Offset
 
 	results := make([]Item, 0)
-	for _, match := range findTelegramLinks(src) {
+	for _, match := range matches {
+		if r.Context().Err() != nil {
+			return
+		}
 		res.Match = match
 		items, err := hackLinks(res)
+		if r.Context().Err() != nil {
+			return
+		}
 		if err != nil {
 			log.Printf("提取直链失败: %+v", err)
 			continue
@@ -691,6 +917,9 @@ func handleLink(w http.ResponseWriter, r *http.Request) {
 		results = append(results, items...)
 	}
 
+	if r.Context().Err() != nil {
+		return
+	}
 	if len(results) == 0 {
 		http.Error(w, "未找到可下载的媒体", http.StatusNotFound)
 		return
@@ -727,15 +956,31 @@ func forwardSource(message *telegram.MessageObj) (channelID int64, postID int32,
 		return 0, 0, false
 	}
 	channel, ok := message.FwdFrom.FromID.(*telegram.PeerChannel)
-	if !ok {
+	if !ok || channel == nil {
 		return 0, 0, false
 	}
-	return channel.ChannelID, message.FwdFrom.ChannelPost, true
+	converted, valid := channelCID(channel.ChannelID)
+	if !valid {
+		return 0, 0, false
+	}
+	return converted, message.FwdFrom.ChannelPost, true
+}
+
+// hasDownloadableFile excludes media such as contacts and polls whose packed
+// File metadata exists even though Telegram has no downloadable file location.
+func hasDownloadableFile(message telegram.NewMessage) bool {
+	if message.File == nil {
+		return false
+	}
+	_, _, _, _, err := telegram.GetFileLocation(message.Media())
+	return err == nil
 }
 
 // handleStream 处理来自 HTTP 的文件流式读取请求
 // 该函数实现了 Range 分段下载支持, 允许像播放普通 mp4 文件一样拖动进度条
 func handleStream(w http.ResponseWriter, r *http.Request) {
+	trace := newStreamRequestTrace(w, r)
+	defer trace.finish()
 	// 0. 检验 HTTP 请求类型, 过滤非法请求
 	if !requireHTTPMethod(w, r, http.MethodGet, http.MethodHead) {
 		return
@@ -757,6 +1002,8 @@ func handleStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	trace.cid, trace.mid = params.CID, params.MID
+
 	param := HandleMs{
 		CID:    params.CID,
 		CNames: params.Channels,
@@ -768,7 +1015,10 @@ func handleStream(w http.ResponseWriter, r *http.Request) {
 
 	msCache, err := infos.handleMs(param)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
+		trace.fail("upstream", err)
+		if r.Context().Err() == nil {
+			http.Error(w, err.Error(), http.StatusNotFound)
+		}
 		return
 	}
 	infos.Mutex.RLock()
@@ -788,7 +1038,7 @@ func handleStream(w http.ResponseWriter, r *http.Request) {
 	}
 
 	src := ms[0]
-	if src.File == nil {
+	if !hasDownloadableFile(src) {
 		http.Error(w, "消息不是有效的媒体文件", http.StatusBadRequest)
 		return
 	}
@@ -814,7 +1064,7 @@ func handleStream(w http.ResponseWriter, r *http.Request) {
 			sm := srcCache.load()
 			sourceVersion := srcCache.Version.Load()
 			infos.Mutex.RUnlock()
-			if len(sm) > 0 && sm[0].File != nil {
+			if len(sm) > 0 && hasDownloadableFile(sm[0]) {
 				msCache = srcCache
 				cacheVersion = sourceVersion
 				ms = sm
@@ -835,6 +1085,11 @@ func handleStream(w http.ResponseWriter, r *http.Request) {
 	chunkSize := 1 * 1024 * 1024
 	// 整个下载分支使用同一份 Workers 快照, 避免判断分支与实际下载并发数在热重载后不一致
 	workers := boundedWorkers(infos.Conf.Load().Workers)
+	ranHeader := r.Header.Get("Range")
+	// 当前未提供 ETag/Last-Modified，无法验证 If-Range，条件续传必须回退全文。
+	if r.Header.Get("If-Range") != "" {
+		ranHeader = ""
+	}
 	if size < int64(chunkSize)*int64(workers) {
 		// 与下方大文件分支保持一致的响应头, 否则浏览器/播放器只能靠内容嗅探猜测 Content-Type,
 		// 对 mkv/ts 等容器并不可靠, 下载模式也拿不到正确文件名
@@ -848,12 +1103,13 @@ func handleStream(w http.ResponseWriter, r *http.Request) {
 
 		// 与大文件分支一致地解析 Range 头, 避免小文件分支明明声明了 Accept-Ranges 却始终整体返回 200,
 		// 导致播放器/下载工具的 seek、断点续传在小文件上失效
-		ranHeader := r.Header.Get("Range")
 		start, end, rangeStatus := handleRanHeader(ranHeader, size)
 		if rangeStatus == http.StatusRequestedRangeNotSatisfiable {
 			writeOOR(w, size)
 			return
 		}
+
+		trace.begin(streamCID, streamMID, fileName, start, end)
 
 		// HEAD 请求只需要头部信息, 文件大小已从消息元数据中获知, 无需真的向 Telegram 发起下载。
 		// 带 Range 时须返回 206, 与下方大文件分支保持一致, 否则断点续传/seek 探测会误判
@@ -862,8 +1118,38 @@ func handleStream(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		clientIP := handleClientIP(r)
-		log.Printf("正在处理来自 %s 的请求, 开始下载, cid=%d, mid=%d, name=%s", clientIP, params.CID, params.MID, fileName)
+		if serveSmallDirectRange(
+			w, r, trace, rangeStatus, start, end, size, cacheVersion, &src, "下载失败: 文件引用持续过期",
+			func(ctx context.Context, media telegram.MessageMedia, rangeStart, rangeEnd int64) ([]byte, error) {
+				content, _, err := client.DownloadChunkRangeContext(ctx, media, rangeStart, rangeEnd, chunkSize, &telegram.DownloadOptions{
+					NoMediaDC:      true,
+					RequestTimeout: 8 * time.Second,
+				})
+				return content, err
+			},
+			func(ctx context.Context, version int64) (telegram.NewMessage, error) {
+				refreshParams := param
+				refreshParams.Ctx = ctx
+				return infos.refreshMs(client, version, refreshParams, msCache)
+			},
+			func() { infos.connectStat(cate).touch() },
+			func(error) {
+				stat := infos.connectStat(cate)
+				safeGo(func() {
+					stat.fail(client)
+					if stat.TCPDead.Load() {
+						if err := infos.wakeTCP(client, cate); err != nil {
+							log.Printf("TCP 重连失败: %+v", err)
+						} else if infos.Conf.Load().DeBUG {
+							log.Print("TCP 重连成功")
+						}
+					}
+				})
+			},
+		) {
+			return
+		}
+
 		buf := new(bytes.Buffer)
 		// 与封面一致, 小文件直接使用普通 DC, 不等待 media DC 握手回退。
 		if !infos.downloadMediaR(w, client, cate, &src, param, msCache, buf, &telegram.DownloadOptions{
@@ -872,13 +1158,14 @@ func handleStream(w http.ResponseWriter, r *http.Request) {
 			ChunkSize: int32(chunkSize),
 			Threads:   workers,
 			Ctx:       r.Context(),
-		}, "下载失败: 文件引用持续过期") {
+		}, "下载失败: 文件引用持续过期", trace) {
 			return
 		}
 		infos.connectStat(cate).touch()
 
 		content, err := bufferedContentRange(buf.Bytes(), size, start, end)
 		if err != nil {
+			trace.fail("upstream", err)
 			http.Error(w, err.Error(), http.StatusBadGateway)
 			return
 		}
@@ -890,10 +1177,10 @@ func handleStream(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Length", strconv.Itoa(len(content)))
 			w.WriteHeader(http.StatusPartialContent)
 		}
-		if n, err := writeResChunk(w, content, time.Now); err != nil {
-			log.Printf("写入长度 %d 的响应体失败: %+v", n, err)
+		if err := trace.write(w, content); err != nil {
 			return
 		}
+		trace.complete()
 	} else {
 		// 6. 设置 HTTP 响应头
 		w.Header().Set("Accept-Ranges", "bytes") // 启用 Range 支持
@@ -906,7 +1193,6 @@ func handleStream(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Disposition", contentDis(disposition, fileName))
 
 		// 7. 处理 HTTP Range 请求（分段读取的核心逻辑）
-		ranHeader := r.Header.Get("Range")
 		start, end, rangeStatus := handleRanHeader(ranHeader, size)
 		// 必须在写出任何响应头之前判定, 否则 416 无法替换已发送的 206
 		if rangeStatus == http.StatusRequestedRangeNotSatisfiable {
@@ -914,6 +1200,7 @@ func handleStream(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		trace.begin(streamCID, streamMID, fileName, start, end)
 		writeRanHeaders(w, start, end, size, rangeStatus)
 
 		// 提前发送 Header，重置客户端(ExoPlayer)连接超时倒计时
@@ -926,11 +1213,9 @@ func handleStream(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		clientIP := handleClientIP(r)
-		log.Printf("正在处理来自 %s 的请求, 开始下载, cid=%d, mid=%d, name=%s, start=%d, end=%d", clientIP, params.CID, params.MID, fileName, start, end)
-
 		// Only allocate the download queue for a valid GET range.
 		stream := newStream(r.Context(), client, src.Media(), workers, streamMID, streamCID, size, fileName, cate)
+		stream.RequestID = trace.id
 		stream.Ms = ms
 		stream.MessageCache = msCache
 		stream.MessageCacheVersion = cacheVersion
@@ -964,10 +1249,7 @@ func handleStream(w http.ResponseWriter, r *http.Request) {
 			for {
 				select {
 				case <-r.Context().Done():
-					// 客户端断开连接（如浏览器关闭或拖动进度条导致旧请求作废）
-					if infos.Conf.Load().DeBUG {
-						log.Printf("流式传输文件已取消: cid=%d, mid=%d, name=%s", params.CID, params.MID, fileName)
-					}
+					trace.fail("waiting", r.Context().Err())
 					return
 				case task := <-stream.Tasks:
 					// 读取一个下载好的分片任务; stream.Tasks 从不 close()/发送 nil, 无需判空。
@@ -980,7 +1262,7 @@ func handleStream(w http.ResponseWriter, r *http.Request) {
 					// Wait for this task using its shared worker/HTTP budget.
 					content, ok, waitErr := task.waitContent(r.Context())
 					if waitErr != nil {
-						log.Printf("等待流式分片结束: cid=%d, mid=%d, name=%s, err=%v", params.CID, params.MID, fileName, waitErr)
+						trace.fail("waiting", waitErr)
 						return
 					}
 					{
@@ -990,25 +1272,22 @@ func handleStream(w http.ResponseWriter, r *http.Request) {
 							// 因此此刻读取 task.Error 是安全的。失败时必须中止响应并如实记录,
 							// 否则会按已声明的 Content-Length 静默截断文件, 日志还误报"已完成"
 							if err := task.Error; err != nil {
-								log.Printf("切片下载出错: cid=%d, mid=%d, start=%d, end=%d, name=%s, error=%+v", params.CID, params.MID, task.ContentStart, task.ContentEnd, fileName, err)
-								return
-							}
-							if infos.Conf.Load().DeBUG {
-								log.Printf("流式传输文件已完成: cid=%d, mid=%d, name=%s", params.CID, params.MID, fileName)
+								trace.fail("upstream", err)
+							} else {
+								trace.complete()
 							}
 							return
 						}
 
 						// 写入响应
 						if len(content) > 0 {
-							if _, err := writeResChunk(w, content, time.Now); err != nil {
-								log.Printf("写入文件流时出错: cid=%d, mid=%d, name=%s, err=%v", params.CID, params.MID, fileName, err)
+							if err := trace.write(w, content); err != nil {
 								return
 							}
 						}
 						// 检查是否已经写完当前请求的所有范围
 						if task.ContentEnd >= end {
-							log.Printf("流式传输文件已完成: cid=%d, mid=%d, name=%s", params.CID, params.MID, fileName)
+							trace.complete()
 							status := infos.connectStat(cate)
 							if status.TCPDead.Load() {
 								if err := infos.wakeTCP(client, cate); err != nil {
@@ -1032,7 +1311,7 @@ func handleStream(w http.ResponseWriter, r *http.Request) {
 						timer.Reset(remaining)
 						continue
 					}
-					log.Printf("流式传输文件超时: cid=%d, mid=%d, name=%s", params.CID, params.MID, fileName)
+					trace.fail("waiting", context.DeadlineExceeded)
 					return
 				}
 			}
@@ -1042,6 +1321,12 @@ func handleStream(w http.ResponseWriter, r *http.Request) {
 
 // handleSources 获取相册中的所有文件
 func handleSources(w http.ResponseWriter, r *http.Request) {
+	handleSourcesWithGroup(w, r, func(ctx context.Context, client *telegram.Client, peer any, mid int32) ([]telegram.NewMessage, error) {
+		return client.GetMediaGroupContext(ctx, peer, mid)
+	})
+}
+
+func handleSourcesWithGroup(w http.ResponseWriter, r *http.Request, getMediaGroup func(context.Context, *telegram.Client, any, int32) ([]telegram.NewMessage, error)) {
 	// 0. 检验 HTTP 请求类型, 过滤非法请求
 	if !requireHTTPMethod(w, r, http.MethodGet, http.MethodHead) {
 		return
@@ -1082,6 +1367,9 @@ func handleSources(w http.ResponseWriter, r *http.Request) {
 	}
 
 	msCache, err := infos.handleMs(param)
+	if r.Context().Err() != nil {
+		return
+	}
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusNotFound)
 		return
@@ -1097,7 +1385,10 @@ func handleSources(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "消息不是有效的媒体组", http.StatusNotFound)
 		return
 	}
-	ms, err := src.Client.GetMediaGroupContext(r.Context(), src.Peer, src.ID)
+	ms, err := getMediaGroup(r.Context(), src.Client, src.Peer, src.ID)
+	if r.Context().Err() != nil {
+		return
+	}
 	if err != nil {
 		log.Printf("提取媒体组错误: %+v", err)
 		http.Error(w, err.Error(), http.StatusNotFound)
@@ -1123,7 +1414,7 @@ func handleSources(w http.ResponseWriter, r *http.Request) {
 		filter = params.Filters[0]
 	}
 	for _, m := range ms {
-		if m.File == nil {
+		if !hasDownloadableFile(m) {
 			continue
 		}
 		if isVideoFile(m.File.Ext) && m.File.Size < filter {
@@ -1178,7 +1469,7 @@ func handleSearchWith(w http.ResponseWriter, r *http.Request, search func(string
 	limit := params.Limit
 
 	clientIP := handleClientIP(r)
-	log.Printf("正在处理来自 %s 的请求, 开始搜索, page=%d, offset=%d, limit=%d, keywords=%s", clientIP, page, offset, limit, src)
+	log.Printf("正在处理来自 %s 的请求, 开始搜索, page=%d, offset=%d, limit=%d, keyword_count=%d", clientIP, page, offset, limit, len(words))
 
 	// 整个搜索请求使用同一份配置快照, Conf 已是原子指针, 无需再靠 Mutex 保护读取
 	conf := infos.Conf.Load()
@@ -1204,6 +1495,17 @@ func handleSearchWith(w http.ResponseWriter, r *http.Request, search func(string
 	lenWords := len(words)
 	lenFilters := len(params.Filters)
 	for num, channel := range channels {
+		keywords := ""
+		// A single keyword applies to every channel; multiple values keep their positions.
+		if lenWords == 1 {
+			keywords = words[0]
+		} else if num < lenWords {
+			keywords = words[num]
+		}
+		keywords = strings.TrimSpace(keywords)
+		if keywords == "" || keywords == "#" {
+			continue
+		}
 		if err := infos.acquireSearch(r.Context(), maxCount); err != nil {
 			return
 		}
@@ -1225,22 +1527,9 @@ func handleSearchWith(w http.ResponseWriter, r *http.Request, search func(string
 				filter = params.Filters[num]
 			}
 
-			keywords := ""
-			// 关键词为单值时作用到所有频道（常见用法: 一个词搜全部频道）;
-			// 多值时按位置一一对应; 频道数超出关键词数时, 超出频道无关键词, 走下方跳过逻辑
-			if lenWords == 1 {
-				keywords = words[0]
-			} else if num < lenWords {
-				keywords = words[num]
-			}
-
-			keywords = strings.TrimSpace(keywords)
-			if keywords == "" || keywords == "#" {
-				return
-			}
 			result, err := search(channel, keywords, page, limit, int32(offset), filter, params.Reverse, r.Context())
 			if err != nil {
-				log.Printf("搜索频道 %s 失败: %+v", channel, err)
+				log.Printf("搜索频道 %q 失败: %+v", channel, err)
 			}
 			select {
 			case <-r.Context().Done():
@@ -1344,7 +1633,9 @@ func handleComments(w http.ResponseWriter, r *http.Request) {
 
 	msCache, err := infos.handleMs(param)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusNotFound)
+		if r.Context().Err() == nil {
+			http.Error(w, err.Error(), http.StatusNotFound)
+		}
 		return
 	}
 	ms := msCache.load()
@@ -1354,7 +1645,9 @@ func handleComments(w http.ResponseWriter, r *http.Request) {
 	}
 	ms, hasMore, err := infos.handleComments(params.MID, params.Offset, params.Page, params.Limit, ms, r.Context())
 	if err != nil {
-		http.Error(w, "获取评论失败", http.StatusInternalServerError)
+		if r.Context().Err() == nil {
+			http.Error(w, "获取评论失败", http.StatusInternalServerError)
+		}
 		return
 	}
 
@@ -1373,10 +1666,9 @@ func handleComments(w http.ResponseWriter, r *http.Request) {
 		filter = params.Filters[0]
 	}
 	for _, m := range ms {
-		// ms[0] 是 handleMs 直接取来的锚点消息，不像评论区回复那样经过 IsMedia 过滤，
-		// 锚点帖子本身可能是纯文本/无媒体消息或频道解析失败，m.File/m.Channel 此时为 nil，
-		// 必须先判空再访问 —— handleItem 内部会直接读 m.Channel.ID，同样需要先排除掉
-		if m.File == nil || m.Channel == nil {
+		// ms[0] 是 handleMs 直接取来的锚点消息，尚未经过回复的可下载文件筛选。
+		// 锚点也可能是纯文本、不可下载媒体或缺少频道信息，输出前统一校验。
+		if m.Channel == nil || !hasDownloadableFile(m) {
 			continue
 		}
 		if isVideoFile(m.File.Ext) && m.File.Size < filter {
@@ -1443,18 +1735,26 @@ func hackLinks(res HackLink) (items []Item, err error) {
 	match := res.Match
 	// 1. 解析 Chat ID 或 Username
 	if match[2] != "" {
-		// 如果是 c/(\d+)，代表私有频道链接，需要给 ID 补充前缀 -100
-		value, err := strconv.ParseInt("-100"+match[2], 10, 64)
-		if err != nil {
+		// c/(\d+) 是私有频道链接: 链接里是原始频道 ID, 接口使用带标记的 Bot API
+		// 数值形式, 不能用字符串拼接 -100 (宽度不足时拼出的值并非频道 ID)
+		raw, err := strconv.ParseInt(match[2], 10, 64)
+		converted, valid := int64(0), err == nil
+		if valid {
+			converted, valid = channelCID(raw)
+		}
+		if !valid {
+			if err == nil {
+				err = errors.New("频道 ID 超出有效范围")
+			}
 			log.Printf("解析频道ID失败: %+v", err)
 			if res.M != nil {
-				if _, err := res.M.Reply("解析频道ID失败"); err != nil {
-					log.Printf("发送消息失败: %+v", err)
+				if _, replyErr := res.M.Reply("解析频道ID失败"); replyErr != nil {
+					log.Printf("发送消息失败: %+v", replyErr)
 				}
 			}
 			return items, err
 		}
-		cid = value
+		cid = converted
 	} else {
 		// 否则匹配的是公开频道的 username
 		channelInfo, err := infos.handleChannelContext(res.Ctx, match[3])
@@ -1509,38 +1809,99 @@ func hackLinks(res HackLink) (items []Item, err error) {
 		}
 	}
 
-	items = make([]Item, 0, len(ms))
-	for _, src := range ms {
-		if src.Message == nil || src.File == nil {
-			continue
-		}
-		if src.Message.GroupedID != 0 {
-			medias, err := src.Client.GetMediaGroupContext(res.Ctx, src.Peer, src.ID)
-			if err != nil {
-				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-					return nil, err
-				}
-				log.Printf("提取媒体组错误: %+v", err)
-			}
-			for _, media := range medias {
-				if media.File == nil {
-					continue
-				}
-				items = append(items, handleItem(media))
-			}
-		} else {
-			if !src.IsMedia() {
-				log.Printf("消息不包含媒体: cid=%v, mid=%d", cid, mid)
-				continue
-			}
-			items = append(items, handleItem(src))
-		}
+	items, err = linkMediaItems(res.Ctx, ms, func(ctx context.Context, client *telegram.Client, peer any, mid int32) ([]telegram.NewMessage, error) {
+		return client.GetMediaGroupContext(ctx, peer, mid)
+	})
+	if err != nil {
+		return nil, err
 	}
-
 	if len(items) == 0 {
 		err = errors.New("未获取到有效链接")
 		log.Printf("未获取到有效链接: cid=%v, mid=%d", cid, mid)
 		return items, err
+	}
+	return items, nil
+}
+
+type linkedAlbumKey struct {
+	chatID  int64
+	groupID int64
+}
+
+// linkMediaItems expands album messages from a post or its comments into file items.
+func linkMediaItems(ctx context.Context, ms []telegram.NewMessage, getMediaGroup func(context.Context, *telegram.Client, any, int32) ([]telegram.NewMessage, error)) ([]Item, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	items := make([]Item, 0, len(ms))
+	attemptedAlbums := make(map[linkedAlbumKey]struct{})
+	type messageKey struct {
+		chatID int64
+		mid    int32
+	}
+	emitted := make(map[messageKey]struct{})
+	appendMedia := func(media telegram.NewMessage) {
+		if !hasDownloadableFile(media) {
+			return
+		}
+		key := messageKey{chatID: media.ChatID(), mid: media.ID}
+		if _, exists := emitted[key]; exists {
+			return
+		}
+		emitted[key] = struct{}{}
+		items = append(items, handleItem(media))
+	}
+	for _, src := range ms {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if src.Message == nil {
+			continue
+		}
+		if src.Message.GroupedID != 0 {
+			key := linkedAlbumKey{chatID: src.ChatID(), groupID: src.Message.GroupedID}
+			if _, attempted := attemptedAlbums[key]; attempted {
+				appendMedia(src)
+				continue
+			}
+			attemptedAlbums[key] = struct{}{}
+
+			medias := make([]telegram.NewMessage, 0, 1)
+			if hasDownloadableFile(src) {
+				medias = append(medias, src)
+			}
+			if src.Client != nil {
+				group, err := getMediaGroup(ctx, src.Client, src.Peer, src.ID)
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				if err != nil {
+					if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+						return nil, err
+					}
+					log.Printf("提取媒体组错误: %+v", err)
+				} else if len(group) > 0 {
+					medias = group
+				}
+			}
+			for _, media := range medias {
+				appendMedia(media)
+			}
+			// Partial album responses must not discard the known source message.
+			appendMedia(src)
+		} else {
+			if !hasDownloadableFile(src) {
+				log.Printf("消息不包含媒体: cid=%v, mid=%d", src.ChatID(), src.ID)
+				continue
+			}
+			appendMedia(src)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	return items, nil
 }

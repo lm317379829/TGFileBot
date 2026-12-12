@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"time"
@@ -37,7 +38,11 @@ func (stream *Stream) mediaCacheKey() string {
 	return mediaCacheName(stream.CID, stream.MID) + ":" + stream.ContentIdentity
 }
 
-func (stream *Stream) setRefreshedMessages(ms []telegram.NewMessage) error {
+func (stream *Stream) setRefreshedMessages(ms []telegram.NewMessage, contexts ...context.Context) error {
+	ctx := stream.Ctx
+	if len(contexts) > 0 && contexts[0] != nil {
+		ctx = contexts[0]
+	}
 	if len(ms) == 0 {
 		return errors.New("未获取到消息")
 	}
@@ -48,15 +53,24 @@ func (stream *Stream) setRefreshedMessages(ms []telegram.NewMessage) error {
 	if err != nil {
 		return fmt.Errorf("刷新媒体无效: %w", err)
 	}
+	// Commit stream state and the optional snapshot after the contended cache
+	// lock is acquired, so a canceled chunk cannot publish or poison the stream.
+	if stream.MessageCache != nil {
+		infos.Mutex.Lock()
+		defer infos.Mutex.Unlock()
+	}
+	if err := ctx.Err(); err != nil {
+		return streamTaskError(ctx, err)
+	}
 	if stream.ContentIdentity == "" || refreshedIdentity != stream.ContentIdentity {
-		stream.publishMessageSnapshot(ms)
+		stream.publishMessageSnapshotLocked(ms)
 		stream.Error = errMediaChanged
 		return errMediaChanged
 	}
 	stream.Ms = ms
 	*stream.Src = ms[0].Media()
 	stream.Version.Add(1)
-	stream.publishMessageSnapshot(ms)
+	stream.publishMessageSnapshotLocked(ms)
 	return nil
 }
 
@@ -81,6 +95,14 @@ func (stream *Stream) publishMessageSnapshot(ms []telegram.NewMessage) bool {
 	}
 	infos.Mutex.Lock()
 	defer infos.Mutex.Unlock()
+	return stream.publishMessageSnapshotLocked(ms)
+}
+
+// The caller holds infos.Mutex whenever this stream has a message cache.
+func (stream *Stream) publishMessageSnapshotLocked(ms []telegram.NewMessage) bool {
+	if stream.MessageCache == nil {
+		return false
+	}
 	if stream.MessageCache.Version.Load() != stream.MessageCacheVersion {
 		return false
 	}
