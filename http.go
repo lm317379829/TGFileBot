@@ -361,6 +361,58 @@ func handlePicWithMessages(w http.ResponseWriter, r *http.Request, fetch func(Ha
 	handlePicWithDownload(w, r, fetch, infos.downloadMediaR)
 }
 
+// selectMediaThumbnail prefers the largest remote variant by encoded size,
+// with the largest nonempty cached image available as a local fallback.
+func selectMediaThumbnail(media telegram.MessageMedia) (telegram.PhotoSize, []byte) {
+	var actualThumb telegram.PhotoSize
+	var maxSize int32
+	var embeddedThumb []byte
+
+	switchMax := func(s telegram.PhotoSize) {
+		switch sz := s.(type) {
+		case *telegram.PhotoSizeObj:
+			if sz != nil && sz.Size > maxSize {
+				maxSize = sz.Size
+				actualThumb = sz
+			}
+		case *telegram.PhotoSizeProgressive:
+			if sz == nil {
+				return
+			}
+			var sMax int32
+			for _, m := range sz.Sizes {
+				if m > sMax {
+					sMax = m
+				}
+			}
+			if sMax > maxSize {
+				maxSize = sMax
+				actualThumb = sz
+			}
+		case *telegram.PhotoCachedSize:
+			if sz != nil && len(sz.Bytes) > len(embeddedThumb) {
+				embeddedThumb = sz.Bytes
+			}
+		}
+	}
+
+	switch m := media.(type) {
+	case *telegram.MessageMediaPhoto:
+		if p, ok := m.Photo.(*telegram.PhotoObj); ok {
+			for _, s := range p.Sizes {
+				switchMax(s)
+			}
+		}
+	case *telegram.MessageMediaDocument:
+		if d, ok := m.Document.(*telegram.DocumentObj); ok {
+			for _, s := range d.Thumbs {
+				switchMax(s)
+			}
+		}
+	}
+	return actualThumb, embeddedThumb
+}
+
 func handlePicWithDownload(w http.ResponseWriter, r *http.Request, fetch func(HandleMs) (*MsCache, error), download func(http.ResponseWriter, *telegram.Client, string, *telegram.NewMessage, HandleMs, *MsCache, *bytes.Buffer, *telegram.DownloadOptions, string, ...*streamRequestTrace) bool) {
 	if !requireHTTPMethod(w, r, http.MethodGet) {
 		return
@@ -409,57 +461,11 @@ func handlePicWithDownload(w http.ResponseWriter, r *http.Request, fetch func(Ha
 	src := ms[0]
 	param = downloadMessageParams(param, src, cate)
 
-	// 从媒体中查找最大的 PhotoSize
-	var actualThumb telegram.PhotoSize
-	var maxSize int32
-	var embeddedThumb []byte
-
-	switchMax := func(s telegram.PhotoSize) {
-		switch sz := s.(type) {
-		case *telegram.PhotoSizeObj:
-			if sz != nil && sz.Size > maxSize {
-				maxSize = sz.Size
-				actualThumb = sz
-			}
-		case *telegram.PhotoSizeProgressive:
-			if sz == nil {
-				return
-			}
-			var sMax int32
-			for _, m := range sz.Sizes {
-				if m > sMax {
-					sMax = m
-				}
-			}
-			if sMax > maxSize {
-				maxSize = sMax
-				actualThumb = sz
-			}
-		case *telegram.PhotoCachedSize:
-			if sz != nil && len(sz.Bytes) > len(embeddedThumb) {
-				embeddedThumb = sz.Bytes
-			}
-		}
-	}
-
 	if !src.IsMedia() {
 		http.Error(w, "消息不包含媒体", http.StatusBadRequest)
 		return
 	}
-	switch m := src.Media().(type) {
-	case *telegram.MessageMediaPhoto:
-		if p, ok := m.Photo.(*telegram.PhotoObj); ok {
-			for _, s := range p.Sizes {
-				switchMax(s)
-			}
-		}
-	case *telegram.MessageMediaDocument:
-		if d, ok := m.Document.(*telegram.DocumentObj); ok {
-			for _, s := range d.Thumbs {
-				switchMax(s)
-			}
-		}
-	}
+	actualThumb, embeddedThumb := selectMediaThumbnail(src.Media())
 
 	if actualThumb == nil {
 		if len(embeddedThumb) > 0 {
@@ -489,7 +495,7 @@ func handlePicWithDownload(w http.ResponseWriter, r *http.Request, fetch func(Ha
 	log.Printf("正在处理来自 %s 的请求, 开始下载封面, cid=%d, mid=%d, name=%q", clientIP, params.CID, params.MID, src.File.Name)
 
 	buf := new(bytes.Buffer)
-	// 下载→引用过期刷新→TCP 断开唤醒的公共重试逻辑, 与 handleStream 小文件分支共用
+	// 与 handleStream 小文件分支共用文件引用刷新逻辑。
 	// 封面使用普通 DC 端点, 避免 media DC 不可达时握手超时后才回退。
 	if !download(w, client, cate, &src, param, msCache, buf, &telegram.DownloadOptions{
 		NoMediaDC: true,
@@ -622,8 +628,8 @@ func serveSmallDirectRange(w http.ResponseWriter, r *http.Request, trace *stream
 	return true
 }
 
-// downloadMediaR 下载媒体到 buf, 引用过期自动刷新引用重试、TCP 断开标记失败并异步唤醒主连接。
-// 成功返回 true; 失败时已将错误写入 HTTP 响应并返回 false。handlePic 与 handleStream 小文件分支共用。
+// downloadMediaR 下载媒体到 buf, 文件引用过期时刷新消息并重试。
+// 成功返回 true; 失败时返回 false, 请求未取消时写入 HTTP 错误。handlePic 与 handleStream 小文件分支共用。
 func (infos *Infos) downloadMediaR(w http.ResponseWriter, client *telegram.Client, cate string, src *telegram.NewMessage, param HandleMs, msCache *MsCache, buf *bytes.Buffer, opts *telegram.DownloadOptions, failSrc string, traces ...*streamRequestTrace) bool {
 	return infos.downloadMediaWithRetry(w, client, cate, src, param, msCache, buf, opts, failSrc,
 		func(media telegram.MessageMedia, options *telegram.DownloadOptions) error {
@@ -636,6 +642,11 @@ func (infos *Infos) downloadMediaR(w http.ResponseWriter, client *telegram.Clien
 }
 
 func (infos *Infos) downloadMediaWithRetry(w http.ResponseWriter, client *telegram.Client, cate string, src *telegram.NewMessage, param HandleMs, msCache *MsCache, buf *bytes.Buffer, opts *telegram.DownloadOptions, failSrc string, download func(telegram.MessageMedia, *telegram.DownloadOptions) error, refresh func(int64) (telegram.NewMessage, error), traces ...*streamRequestTrace) bool {
+	if opts != nil && opts.ThumbOnly {
+		// Selection follows the current message without changing caller options.
+		thumbnailOptions := *opts
+		opts = &thumbnailOptions
+	}
 	fail := func(err error) {
 		if len(traces) > 0 && traces[0] != nil {
 			traces[0].fail("upstream", err)
@@ -662,6 +673,21 @@ func (infos *Infos) downloadMediaWithRetry(w http.ResponseWriter, client *telegr
 		if err := requestError(nil); err != nil {
 			fail(err)
 			return false
+		}
+		if opts != nil && opts.ThumbOnly {
+			thumb, embedded := selectMediaThumbnail(src.Media())
+			opts.ThumbSize = thumb
+			if thumb == nil {
+				if len(embedded) == 0 {
+					err := errors.New("未找到缩略图")
+					fail(err)
+					http.Error(w, err.Error(), http.StatusNotFound)
+					return false
+				}
+				buf.Reset()
+				_, _ = buf.Write(embedded)
+				return true
+			}
 		}
 		version := msCache.Version.Load()
 		err := download(src.Media(), opts)
@@ -1021,6 +1047,10 @@ func handleStream(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	if err := r.Context().Err(); err != nil {
+		trace.fail("upstream", err)
+		return
+	}
 	infos.Mutex.RLock()
 	ms := msCache.load()
 	cacheVersion := msCache.Version.Load()
@@ -1073,6 +1103,10 @@ func handleStream(w http.ResponseWriter, r *http.Request) {
 				client = infos.cateClient(cate)
 			}
 		}
+	}
+	if err := r.Context().Err(); err != nil {
+		trace.fail("upstream", err)
+		return
 	}
 	if client == nil {
 		http.Error(w, "对应客户端未就绪", http.StatusServiceUnavailable)
