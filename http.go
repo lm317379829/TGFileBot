@@ -323,9 +323,14 @@ func handleRanHeader(src string, size int64) (start, end int64, status int) {
 }
 
 // writeOOR 按 RFC 7233 返回 416 响应, 必须在 WriteHeader 前设置 Content-Range
-func writeOOR(w http.ResponseWriter, size int64) {
+func writeOOR(w http.ResponseWriter, size int64) error {
+	controller := http.NewResponseController(w)
+	if err := controller.SetWriteDeadline(time.Now().Add(timeoutRes)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		return err
+	}
 	w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", size))
 	http.Error(w, "请求范围不合法", http.StatusRequestedRangeNotSatisfiable)
+	return nil
 }
 
 func writeRanHeaders(w http.ResponseWriter, start, end, size int64, status int) {
@@ -398,13 +403,19 @@ func selectMediaThumbnail(media telegram.MessageMedia) (telegram.PhotoSize, []by
 
 	switch m := media.(type) {
 	case *telegram.MessageMediaPhoto:
-		if p, ok := m.Photo.(*telegram.PhotoObj); ok {
+		if m == nil {
+			return actualThumb, embeddedThumb
+		}
+		if p, ok := m.Photo.(*telegram.PhotoObj); ok && p != nil {
 			for _, s := range p.Sizes {
 				switchMax(s)
 			}
 		}
 	case *telegram.MessageMediaDocument:
-		if d, ok := m.Document.(*telegram.DocumentObj); ok {
+		if m == nil {
+			return actualThumb, embeddedThumb
+		}
+		if d, ok := m.Document.(*telegram.DocumentObj); ok && d != nil {
 			for _, s := range d.Thumbs {
 				switchMax(s)
 			}
@@ -1139,7 +1150,9 @@ func handleStream(w http.ResponseWriter, r *http.Request) {
 		// 导致播放器/下载工具的 seek、断点续传在小文件上失效
 		start, end, rangeStatus := handleRanHeader(ranHeader, size)
 		if rangeStatus == http.StatusRequestedRangeNotSatisfiable {
-			writeOOR(w, size)
+			if err := writeOOR(w, size); err != nil {
+				trace.fail("write", err)
+			}
 			return
 		}
 
@@ -1148,7 +1161,16 @@ func handleStream(w http.ResponseWriter, r *http.Request) {
 		// HEAD 请求只需要头部信息, 文件大小已从消息元数据中获知, 无需真的向 Telegram 发起下载。
 		// 带 Range 时须返回 206, 与下方大文件分支保持一致, 否则断点续传/seek 探测会误判
 		if r.Method == http.MethodHead {
+			controller := http.NewResponseController(w)
+			if err := controller.SetWriteDeadline(time.Now().Add(timeoutRes)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+				trace.fail("write", err)
+				return
+			}
 			writeRanHeaders(w, start, end, size, rangeStatus)
+			if err := controller.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+				trace.fail("write", err)
+				return
+			}
 			return
 		}
 
@@ -1230,16 +1252,24 @@ func handleStream(w http.ResponseWriter, r *http.Request) {
 		start, end, rangeStatus := handleRanHeader(ranHeader, size)
 		// 必须在写出任何响应头之前判定, 否则 416 无法替换已发送的 206
 		if rangeStatus == http.StatusRequestedRangeNotSatisfiable {
-			writeOOR(w, size)
+			if err := writeOOR(w, size); err != nil {
+				trace.fail("write", err)
+			}
 			return
 		}
 
 		trace.begin(streamCID, streamMID, fileName, start, end)
 		writeRanHeaders(w, start, end, size, rangeStatus)
 
-		// 提前发送 Header，重置客户端(ExoPlayer)连接超时倒计时
-		if flusher, ok := w.(http.Flusher); ok {
-			flusher.Flush()
+		// 首部刷新也可能阻塞；与正文写入使用相同期限并保留写端错误。
+		controller := http.NewResponseController(w)
+		if err := controller.SetWriteDeadline(time.Now().Add(timeoutRes)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			trace.fail("write", err)
+			return
+		}
+		if err := controller.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			trace.fail("write", err)
+			return
 		}
 
 		// 如果是 HEAD 请求, 只返回首部信息后提早结束避免开启流媒体下载协程
